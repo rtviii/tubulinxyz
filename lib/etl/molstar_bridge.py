@@ -3,6 +3,8 @@ Bridge to Molstar TypeScript extraction scripts.
 """
 
 import json
+import os
+import signal
 import shutil
 import subprocess
 from pathlib import Path
@@ -19,14 +21,26 @@ from lib.types import (
 )
 
 
+def extraction_timeout(cif_path: Path) -> int:
+    """Seconds allowed for one extraction: ten minutes, plus four seconds for every MB
+    of mmCIF beyond 100 (the axoneme entries are 350 to 530 MB)."""
+    try:
+        size_mb = os.path.getsize(cif_path) / 1e6
+    except OSError:
+        size_mb = 0
+    return int(600 + 4 * max(0.0, size_mb - 100))
+
+
 def run_molstar_extraction(
     cif_path: Path,
     rcsb_id: str,
     output_path: Path,
     script_path: Path,
     project_root: Path,
-    timeout: int = 600,
+    timeout: Optional[int] = None,
 ) -> Optional[MolstarExtractionResult]:
+    if timeout is None:
+        timeout = extraction_timeout(cif_path)
     local_tsx = project_root / "node_modules" / ".bin" / "tsx"
 
     if local_tsx.exists():
@@ -38,21 +52,27 @@ def run_molstar_extraction(
     cmd.extend([str(cif_path), rcsb_id.upper(), str(output_path)])
 
     try:
-        result = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=timeout, cwd=project_root
+        # Own process group: tsx starts node as a child, and killing only tsx on a
+        # timeout leaves node running (and holding gigabytes) as an orphan.
+        proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            cwd=project_root, start_new_session=True,
         )
+        try:
+            _, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.communicate()
+            logger.error(f"Molstar extraction timed out after {timeout}s for {rcsb_id}")
+            return None
 
-        if result.returncode != 0:
+        if proc.returncode != 0:
             logger.error(
-                f"Molstar extraction failed for {rcsb_id}: {result.stderr[:500]}"
+                f"Molstar extraction failed for {rcsb_id}: {stderr[:500]}"
             )
             return None
 
         return parse_extraction_result(output_path)
-
-    except subprocess.TimeoutExpired:
-        logger.error(f"Molstar extraction timed out for {rcsb_id}")
-        return None
     except Exception as e:
         logger.error(f"Molstar extraction error for {rcsb_id}: {e}")
         return None
@@ -148,6 +168,7 @@ def parse_extraction_result(output_path: Path) -> Optional[MolstarExtractionResu
                         auth_asym_id=r["auth_asym_id"],
                         auth_seq_id=seq_id,
                         comp_id=r["comp_id"],
+                        interactions=r.get("interactions"),
                     )
                 )
             binding_sites.append(
@@ -171,6 +192,7 @@ def parse_extraction_result(output_path: Path) -> Optional[MolstarExtractionResu
                         auth_asym_id=r["auth_asym_id"],
                         auth_seq_id=seq_id,
                         comp_id=r["comp_id"],
+                        interactions=r.get("interactions"),
                     )
                 )
             partner_contacts.append(

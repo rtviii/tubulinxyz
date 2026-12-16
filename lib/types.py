@@ -254,16 +254,25 @@ class BindingSiteResidue(BaseModel):
     auth_seq_id: int = Field(validation_alias="observed_index")
     comp_id: str
     master_index: Optional[int] = None
+    # Kinds of contact this residue makes with the ligand or partner chain whose 5A
+    # shell it is in (hydrogen_bond, weak_hydrogen_bond, ionic, cation_pi, pi_stacking,
+    # halogen_bond, hydrophobic, metal_coordination, water_bridge, covalent).
+    # [] = in the shell, no typed contact. None = extracted before typed contacts
+    # existed, so nothing is known beyond "within 5A".
+    interactions: Optional[List[str]] = None
 
     model_config = {"populate_by_name": True}
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        d: Dict[str, Any] = {
             "auth_asym_id": self.auth_asym_id,
             "auth_seq_id": self.auth_seq_id,
             "comp_id": self.comp_id,
             "master_index": self.master_index,
         }
+        if self.interactions is not None:
+            d["interactions"] = self.interactions
+        return d
 
 
 class LigandBindingSite(BaseModel):

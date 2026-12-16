@@ -5,6 +5,12 @@ import { trajectoryFromMmCIF } from 'molstar/lib/mol-model-formats/structure/mmc
 import { Structure, StructureElement, StructureProperties, StructureSelection, QueryContext, Unit } from 'molstar/lib/mol-model/structure';
 import { MolScriptBuilder as MS } from 'molstar/lib/mol-script/language/builder';
 import { compile } from 'molstar/lib/mol-script/runtime/query/compiler';
+import { computeInteractions, InteractionsParams } from 'molstar/lib/mol-model-props/computed/interactions/interactions';
+import { InteractionType } from 'molstar/lib/mol-model-props/computed/interactions/common';
+import { ParamDefinition as PD } from 'molstar/lib/mol-util/param-definition';
+import { SyncRuntimeContext } from 'molstar/lib/mol-task/execution/synchronous';
+import { AssetManager } from 'molstar/lib/mol-util/assets';
+import { StructConn } from 'molstar/lib/mol-model-formats/structure/property/bonds/struct_conn';
 
 import * as fs from 'fs/promises';
 import * as path from 'path';
@@ -26,10 +32,15 @@ interface ObservedSequenceData {
     residues: ObservedResidue[];
 }
 
+// A residue of the 5A shell. `interactions` lists the kinds of contact the residue makes with
+// the ligand or partner chain the shell was built around: the eight non-covalent kinds of
+// Mol*'s InteractionsProvider, `water_bridge` (one water hydrogen-bonded to both sides) and
+// `covalent` (a struct_conn record). Empty means the residue is near but makes none.
 interface NeighborhoodResidue {
     auth_asym_id: string;
     auth_seq_id: number;
     comp_id: string;
+    interactions: string[];
 }
 
 interface SimplifiedLigandNeighborhood {
@@ -52,6 +63,8 @@ interface PartnerContact {
 
 interface ExtractionResult {
     rcsb_id: string;
+    // Present when shell residues carry `interactions`; files written before this have neither.
+    interactions_method: string;
     sequences: ObservedSequenceData[];
     ligand_neighborhoods: SimplifiedLigandNeighborhood[];
     partner_contacts: PartnerContact[];
@@ -108,6 +121,192 @@ async function loadStructureFromCif(cifContent: string): Promise<Structure> {
     const block = parsed.result.blocks[0];
     const trajectory = await trajectoryFromMmCIF(block).run();
     return Structure.ofModel(trajectory.representative);
+}
+
+// ============================================================
+// Typed interactions on top of the 5A shell
+// ============================================================
+
+// Bump when the shell, the providers, their parameters or the Mol* version change what is computed.
+// v2: partner shell seeded on polymer atoms only; water_bridge and covalent added.
+const INTERACTIONS_METHOD = 'shell-5A-polymer-seed/molstar-interactions-all-providers-default-params/water-bridge/struct-conn-covalent/v2';
+
+const WATER_NAMES = new Set(['HOH', 'DOD', 'WAT']);
+
+const INTERACTION_NAME: Record<number, string> = {
+    [InteractionType.HydrogenBond]: 'hydrogen_bond',
+    [InteractionType.WeakHydrogenBond]: 'weak_hydrogen_bond',
+    [InteractionType.Ionic]: 'ionic',
+    [InteractionType.CationPi]: 'cation_pi',
+    [InteractionType.PiStacking]: 'pi_stacking',
+    [InteractionType.HalogenBond]: 'halogen_bond',
+    [InteractionType.Hydrophobic]: 'hydrophobic',
+    [InteractionType.MetalCoordination]: 'metal_coordination',
+};
+
+// Every provider switched on, each with the library's own default limits (Mol* itself leaves
+// ionic, hydrophobic and weak hydrogen bonds off by default). Which kinds count as "interacting"
+// is decided by whoever reads the data, not here.
+const INTERACTION_PROPS = (() => {
+    const providers: Record<string, unknown> = {};
+    const providerParams = (InteractionsParams.providers as any).params;
+    for (const name of Object.keys(providerParams)) {
+        providers[name] = { name: 'on', params: PD.getDefaultValues(providerParams[name].map('on').params) };
+    }
+    return { ...PD.getDefaultValues(InteractionsParams as any), providers };
+})();
+
+/**
+ * Interactions between a source (a ligand, or the protein of one chain) and the protein
+ * residues around it, computed on the source's 5A neighbourhood. Returns residue key
+ * (`chain:auth_seq_id`) -> kinds of interaction that residue makes with the source.
+ *
+ * Computing on the neighbourhood instead of the whole entry keeps memory flat on the large
+ * lattice entries (over a million atoms); the two were compared and agree.
+ */
+async function typedContacts(
+    hood: Structure,
+    isSource: (loc: StructureElement.Location) => boolean
+): Promise<Map<string, Set<string>>> {
+    const byResidue = new Map<string, Set<string>>();
+    const interactions = await computeInteractions(
+        { runtime: SyncRuntimeContext, assetManager: new AssetManager() } as any,
+        hood,
+        INTERACTION_PROPS as any
+    );
+
+    const locA = StructureElement.Location.create(hood, hood.units[0], hood.units[0].elements[0]);
+    const locB = StructureElement.Location.create(hood, hood.units[0], hood.units[0].elements[0]);
+
+    // Waters hydrogen-bonded to the source, and the protein residues each water is bonded to.
+    // A residue bonded to a water that is also bonded to the source gets `water_bridge`.
+    const sourceWaters = new Set<string>();
+    const waterResidues = new Map<string, Set<string>>();
+    const isWater = (loc: StructureElement.Location) => WATER_NAMES.has(StructureProperties.atom.auth_comp_id(loc).toUpperCase());
+    const residueKey = (loc: StructureElement.Location) =>
+        `${StructureProperties.chain.auth_asym_id(loc)}:${StructureProperties.residue.auth_seq_id(loc)}`;
+
+    const visit = (type: number) => {
+        const sourceA = isSource(locA);
+        const sourceB = isSource(locB);
+        const waterA = !sourceA && isWater(locA);
+        const waterB = !sourceB && isWater(locB);
+        if (waterA || waterB) {
+            if (waterA && waterB) return;
+            if (type !== InteractionType.HydrogenBond) return;
+            const water = waterA ? locA : locB;
+            const partner = waterA ? locB : locA;
+            const waterKey = `${water.unit.id}:${water.unit.residueIndex[water.element]}`;
+            if (waterA ? sourceB : sourceA) {
+                sourceWaters.add(waterKey);
+            } else if (isProteinResidue(StructureProperties.atom.auth_comp_id(partner))) {
+                if (!waterResidues.has(waterKey)) waterResidues.set(waterKey, new Set());
+                waterResidues.get(waterKey)!.add(residueKey(partner));
+            }
+            return;
+        }
+        if (sourceA === sourceB) return;
+        const other = sourceA ? locB : locA;
+        if (!isProteinResidue(StructureProperties.atom.auth_comp_id(other))) return;
+        const name = INTERACTION_NAME[type];
+        if (!name) return;
+        const key = residueKey(other);
+        if (!byResidue.has(key)) byResidue.set(key, new Set());
+        byResidue.get(key)!.add(name);
+    };
+
+    // A feature (a donor, a ring, a charged group) is identified by its first member atom.
+    const { contacts, unitsFeatures, unitsContacts } = interactions;
+    for (const edge of contacts.edges) {
+        const unitA = hood.unitMap.get(edge.unitA);
+        const unitB = hood.unitMap.get(edge.unitB);
+        const featuresA = unitsFeatures.get(edge.unitA);
+        const featuresB = unitsFeatures.get(edge.unitB);
+        if (!unitA || !unitB || !featuresA || !featuresB) continue;
+        locA.unit = unitA;
+        locA.element = unitA.elements[featuresA.members[featuresA.offsets[edge.indexA]]];
+        locB.unit = unitB;
+        locB.element = unitB.elements[featuresB.members[featuresB.offsets[edge.indexB]]];
+        visit(edge.props.type);
+    }
+    // Source and residue can share a unit (a ligand modelled inside a polymer chain).
+    for (const unit of hood.units) {
+        const features = unitsFeatures.get(unit.id);
+        const intra = unitsContacts.get(unit.id);
+        if (!features || !intra) continue;
+        locA.unit = unit;
+        locB.unit = unit;
+        for (let i = 0; i < intra.edgeCount; i++) {
+            locA.element = unit.elements[features.members[features.offsets[intra.a[i]]]];
+            locB.element = unit.elements[features.members[features.offsets[intra.b[i]]]];
+            visit(intra.edgeProps.type[i]);
+        }
+    }
+    for (const waterKey of sourceWaters) {
+        for (const key of waterResidues.get(waterKey) ?? []) {
+            if (!byResidue.has(key)) byResidue.set(key, new Set());
+            byResidue.get(key)!.add('water_bridge');
+        }
+    }
+    return byResidue;
+}
+
+// ------------------------------------------------------------
+// Covalent links, from the entry's struct_conn records
+// ------------------------------------------------------------
+
+interface LinkEnd {
+    chain: string;
+    seq: number;
+    comp: string;
+}
+
+interface CovalentLink {
+    a: LinkEnd;
+    b: LinkEnd;
+    disulfide: boolean;
+}
+
+// BondType.Flag values (a const enum in Mol*, not there at run time).
+const BOND_COVALENT = 1;
+const BOND_DISULFIDE = 8;
+
+function findCovalentLinks(structure: Structure): CovalentLink[] {
+    const model = structure.models[0];
+    const conn = StructConn.Provider.get(model);
+    if (!conn) return [];
+    const { residueAtomSegments, chainAtomSegments, residues, chains, atoms } = model.atomicHierarchy;
+    const end = (atomIndex: number): LinkEnd => ({
+        chain: chains.auth_asym_id.value(chainAtomSegments.index[atomIndex]),
+        seq: residues.auth_seq_id.value(residueAtomSegments.index[atomIndex]),
+        comp: atoms.auth_comp_id.value(atomIndex),
+    });
+    const here = (symmetry: string) => !symmetry || symmetry === '1_555';
+
+    const links: CovalentLink[] = [];
+    for (const entry of conn.entries) {
+        if (!(entry.flags & BOND_COVALENT)) continue;
+        if (!here(entry.partnerA.symmetry) || !here(entry.partnerB.symmetry)) continue;
+        links.push({
+            a: end(entry.partnerA.atomIndex),
+            b: end(entry.partnerB.atomIndex),
+            disulfide: (entry.flags & BOND_DISULFIDE) !== 0,
+        });
+    }
+    return links;
+}
+
+function addKind(byResidue: Map<string, Set<string>>, end: LinkEnd, kind: string): void {
+    const key = `${end.chain}:${end.seq}`;
+    if (!byResidue.has(key)) byResidue.set(key, new Set());
+    byResidue.get(key)!.add(kind);
+}
+
+function attachInteractions(residues: NeighborhoodResidue[], byResidue: Map<string, Set<string>>): void {
+    for (const r of residues) {
+        const kinds = byResidue.get(`${r.auth_asym_id}:${r.auth_seq_id}`);
+        r.interactions = kinds ? Array.from(kinds).sort() : [];
+    }
 }
 
 // ============================================================
@@ -205,10 +404,11 @@ function findLigandInstances(structure: Structure): LigandInstance[] {
     return ligands;
 }
 
-function extractLigandNeighborhood(
+async function extractLigandNeighborhood(
     structure: Structure,
-    ligand: LigandInstance
-): SimplifiedLigandNeighborhood | null {
+    ligand: LigandInstance,
+    covalentLinks: CovalentLink[]
+): Promise<SimplifiedLigandNeighborhood | null> {
     try {
         const ligandQuery = MS.struct.generator.atomGroups({
             'residue-test': MS.core.logic.and([
@@ -262,9 +462,25 @@ function extractLigandNeighborhood(
                 neighborhoodResidues.push({
                     auth_asym_id: authAsymId,
                     auth_seq_id: authSeqId,
-                    comp_id: compId
+                    comp_id: compId,
+                    interactions: []
                 });
             }
+        }
+
+        if (neighborhoodResidues.length > 0) {
+            const byResidue = await typedContacts(neighborhoodStructure, loc =>
+                StructureProperties.chain.auth_asym_id(loc) === ligand.authAsymId &&
+                StructureProperties.residue.auth_seq_id(loc) === ligand.authSeqId &&
+                StructureProperties.atom.auth_comp_id(loc) === ligand.compId
+            );
+            const isLigand = (e: LinkEnd) =>
+                e.chain === ligand.authAsymId && e.seq === ligand.authSeqId && e.comp === ligand.compId;
+            for (const link of covalentLinks) {
+                if (isLigand(link.a) && isProteinResidue(link.b.comp)) addKind(byResidue, link.b, 'covalent');
+                else if (isLigand(link.b) && isProteinResidue(link.a.comp)) addKind(byResidue, link.a, 'covalent');
+            }
+            attachInteractions(neighborhoodResidues, byResidue);
         }
 
         neighborhoodResidues.sort((a, b) => {
@@ -295,16 +511,22 @@ function extractLigandNeighborhood(
 // neighbour chain) pair. Both directions of a pair are emitted (once when each side
 // is the seed); the collector keeps only the MAP->tubulin direction. Seeding is
 // restricted to protein chains (the keys of the observed-sequence map) so ligand /
-// water "chains" are never seeded.
-function extractPartnerContacts(
+// water "chains" are never seeded, and within a chain to its POLYMER atoms: a
+// nucleotide, drug, buffer molecule or water that carries the chain's id is not the
+// chain (waters alone added up to 7 residues to an X-ray interface).
+// Of the covalent struct_conn records between chains only disulfides are taken; the
+// plain `covale` ones between two protein chains are mostly modelling artefacts.
+async function extractPartnerContacts(
     structure: Structure,
-    proteinChainIds: string[]
-): PartnerContact[] {
+    proteinChainIds: string[],
+    covalentLinks: CovalentLink[]
+): Promise<PartnerContact[]> {
     const contacts: PartnerContact[] = [];
 
     for (const chainId of proteinChainIds) {
         try {
             const chainQuery = MS.struct.generator.atomGroups({
+                'entity-test': MS.core.rel.eq([MS.ammp('entityType'), 'polymer']),
                 'chain-test': MS.core.rel.eq([MS.ammp('auth_asym_id'), chainId])
             });
 
@@ -346,9 +568,43 @@ function extractPartnerContacts(
                     byChain.get(authAsymId)!.push({
                         auth_asym_id: authAsymId,
                         auth_seq_id: authSeqId,
-                        comp_id: compId
+                        comp_id: compId,
+                        interactions: []
                     });
                 }
+            }
+
+            // Interactions between the POLYMER of the seed chain and its neighbours, the same
+            // atoms the shell was seeded on. They are computed on the interface only: the
+            // neighbours plus the seed residues within 7A of them (no contact Mol* tests
+            // reaches further than 6A), not on the whole seed chain, whose own internal
+            // contacts would be computed and thrown away. On the axoneme entries (over a
+            // thousand chains) that is the difference between minutes and a timeout.
+            if (byChain.size > 0) {
+                const neighbours = MS.struct.generator.atomGroups({
+                    'atom-test': MS.core.logic.not([MS.core.logic.and([
+                        MS.core.rel.eq([MS.ammp('auth_asym_id'), chainId]),
+                        MS.core.rel.eq([MS.ammp('entityType'), 'polymer'])
+                    ])])
+                });
+                const interfaceQuery = compile(MS.struct.modifier.includeSurroundings({
+                    0: neighbours,
+                    radius: 7,
+                    'as-whole-residues': true
+                }));
+                const interfaceStructure = StructureSelection.unionStructure(
+                    interfaceQuery(new QueryContext(neighborhoodStructure)) as StructureSelection
+                );
+                const byResidue = await typedContacts(interfaceStructure, loc =>
+                    StructureProperties.chain.auth_asym_id(loc) === chainId &&
+                    StructureProperties.entity.type(loc) === 'polymer'
+                );
+                for (const link of covalentLinks) {
+                    if (!link.disulfide || link.a.chain === link.b.chain) continue;
+                    if (link.a.chain === chainId) addKind(byResidue, link.b, 'covalent');
+                    else if (link.b.chain === chainId) addKind(byResidue, link.a, 'covalent');
+                }
+                for (const residues of byChain.values()) attachInteractions(residues, byResidue);
             }
 
             for (const [neighborChain, residues] of byChain.entries()) {
@@ -388,9 +644,12 @@ async function runExtraction(cifPath: string, rcsbId: string, outputPath: string
         const ligandInstances = findLigandInstances(structure);
         console.error(`  Found ${ligandInstances.length} ligand instances`);
 
+        const covalentLinks = findCovalentLinks(structure);
+        console.error(`  Found ${covalentLinks.length} covalent struct_conn records`);
+
         const ligandNeighborhoods: SimplifiedLigandNeighborhood[] = [];
         for (const lig of ligandInstances) {
-            const neighborhood = extractLigandNeighborhood(structure, lig);
+            const neighborhood = await extractLigandNeighborhood(structure, lig, covalentLinks);
             if (neighborhood && neighborhood.neighborhood_residues.length > 0) {
                 ligandNeighborhoods.push(neighborhood);
                 console.error(`    ${lig.compId}_${lig.authAsymId}: ${neighborhood.neighborhood_residues.length} nearby residues`);
@@ -399,11 +658,12 @@ async function runExtraction(cifPath: string, rcsbId: string, outputPath: string
 
         console.error(`Extracting inter-chain partner contacts...`);
         const proteinChainIds = sequences.map(s => s.auth_asym_id);
-        const partnerContacts = extractPartnerContacts(structure, proteinChainIds);
+        const partnerContacts = await extractPartnerContacts(structure, proteinChainIds, covalentLinks);
         console.error(`  Found ${partnerContacts.length} inter-chain contact pairs across ${proteinChainIds.length} protein chains`);
 
         const result: ExtractionResult = {
             rcsb_id: rcsbId.toUpperCase(),
+            interactions_method: INTERACTIONS_METHOD,
             sequences,
             ligand_neighborhoods: ligandNeighborhoods,
             partner_contacts: partnerContacts
