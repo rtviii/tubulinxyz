@@ -5,9 +5,11 @@ Tubulin structure ETL collector.
 
 import asyncio
 import json
+import os
+import re
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 from loguru import logger
 
@@ -805,6 +807,122 @@ class TubulinETLCollector:
             "host_organism_ids": sorted(list(set(all_host_ids))),
             "host_organism_names": sorted(list(set(all_host_names))),
         }
+
+
+# ============================================================
+# Re-extraction of contacts only
+# ============================================================
+
+
+def current_contacts_method() -> Optional[str]:
+    """The INTERACTIONS_METHOD string of the extraction script as it is now. The script
+    stamps it into every `<ID>_molstar_raw.json`, so comparing the two says whether an
+    entry's shells and typed contacts were produced by the current script."""
+    m = re.search(r"const INTERACTIONS_METHOD = '([^']+)'", EXTRACT_SCRIPT.read_text())
+    return m.group(1) if m else None
+
+
+def contacts_are_stale(rcsb_id: str, method: Optional[str] = None) -> bool:
+    """True when the entry's raw extraction on disk predates the current script."""
+    method = method or current_contacts_method()
+    raw_path = Path(TubulinStructureAssets(rcsb_id.upper()).paths.molstar_raw_extraction)
+    if not raw_path.exists():
+        return True
+    # `interactions_method` is the second key of the file; no need to parse megabytes.
+    with open(raw_path) as f:
+        head = f.read(600)
+    m = re.search(r'"interactions_method":\s*"([^"]+)"', head)
+    return m is None or m.group(1) != method
+
+
+def reextract_contacts(rcsb_id: str) -> Tuple[int, int]:
+    """Re-run ONLY the Mol* extraction for an entry that already has a profile and
+    patch its shell residues (ligand binding sites, MAP partner contacts) in the
+    profile and the two side files.
+
+    No RCSB calls and no alignment: the chain-to-entity map, the families and the
+    per-chain master-index maps are read back from the profile. Used to bring
+    entries collected by an older extraction script up to the current one.
+
+    Returns (ligand binding sites, partner contacts) written.
+    """
+    rcsb_id = rcsb_id.upper()
+    collector = TubulinETLCollector(rcsb_id)
+    paths = collector.assets.paths
+    if not Path(paths.profile).exists():
+        raise FileNotFoundError(f"no profile for {rcsb_id}")
+    if not Path(paths.cif).exists():
+        raise FileNotFoundError(f"no mmCIF on disk for {rcsb_id}")
+
+    profile = collector.assets.profile()
+
+    # Extract next to the raw file and move it into place last: the raw file's method
+    # stamp is what marks the entry as done, so it must not change before the profile.
+    raw_path = Path(paths.molstar_raw_extraction)
+    tmp_path = raw_path.with_suffix(".json.tmp")
+    molstar_result = run_molstar_extraction(
+        cif_path=Path(paths.cif),
+        rcsb_id=rcsb_id,
+        output_path=tmp_path,
+        script_path=EXTRACT_SCRIPT,
+        project_root=PROJECT_ROOT,
+    )
+    if not molstar_result:
+        tmp_path.unlink(missing_ok=True)
+        raise RuntimeError(f"Molstar extraction failed for {rcsb_id}")
+
+    chain_to_entity = collector._build_chain_to_entity_map(profile.polypeptides)
+    entity_families: Dict[str, Optional[PolymerClass]] = {}
+    chain_mappings: Dict[str, Any] = {}
+    for entity_id, entity in profile.entities.items():
+        if not isinstance(entity, PolypeptideEntity):
+            continue
+        entity_families[entity_id] = entity.family
+        # ChainIndexMappingData carries the one field augmentation reads.
+        chain_mappings.update(entity.chain_index_mappings or {})
+
+    binding_sites = augment_binding_sites(
+        binding_sites=molstar_result.ligand_neighborhoods,
+        chain_mappings=chain_mappings,
+    )
+    partner_contacts = augment_partner_contacts(
+        partner_contacts=collector._build_partner_contacts(
+            raw_contacts=molstar_result.partner_contacts,
+            chain_to_entity=chain_to_entity,
+            entity_families=entity_families,
+            chain_mappings=chain_mappings,
+        ),
+        chain_mappings=chain_mappings,
+    )
+
+    now = datetime.now().isoformat()
+    for file_path, model in (
+        (paths.binding_sites_file,
+         LigandBindingSitesFile(rcsb_id=rcsb_id, generated_at=now, binding_sites=binding_sites)
+         if binding_sites else None),
+        (paths.partner_contacts_file,
+         PartnerContactsFile(rcsb_id=rcsb_id, generated_at=now, partner_contacts=partner_contacts)
+         if partner_contacts else None),
+    ):
+        if model is None:
+            Path(file_path).unlink(missing_ok=True)
+        else:
+            with open(file_path, "w") as f:
+                f.write(model.model_dump_json(indent=2))
+
+    # Patch the two keys in the profile as stored, leaving every other byte's worth of
+    # content as the full collection wrote it.
+    with open(paths.profile) as f:
+        raw_profile = json.load(f)
+    raw_profile["ligand_binding_sites"] = [s.model_dump(mode="json") for s in binding_sites]
+    raw_profile["partner_contacts"] = [c.model_dump(mode="json") for c in partner_contacts]
+    profile_tmp = Path(paths.profile).with_suffix(".json.tmp")
+    with open(profile_tmp, "w") as f:
+        json.dump(raw_profile, f, indent=2)
+    os.replace(profile_tmp, paths.profile)
+    os.replace(tmp_path, raw_path)
+
+    return len(binding_sites), len(partner_contacts)
 
 
 async def main(rcsb_id: str):

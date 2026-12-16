@@ -144,6 +144,19 @@ echo "Uploading any local profiles still missing from Neo4j..."
 write_status "uploading" "Finalizing catalogue..." 0 0 0 0 false
 python cli.py upload-missing --workers 4
 
+# Step 4: Bring entries collected by an OLDER extraction script up to the current
+# one. Step 2 skips every structure that already has a profile, so after an image
+# upgrade that changes what the Mol* extraction computes (typed contacts on the 5A
+# shells arrived in 0.3.0), existing entries would keep their old shells forever.
+# reextract-contacts re-runs only the Mol* step for entries whose
+# <id>_molstar_raw.json carries a different method stamp, patches the profile and
+# re-uploads the entry. No RCSB calls. A no-op once every entry is current.
+# Single worker: the largest entries need several GB and this container has 4G.
+# Not fatal: an entry that fails keeps its old shells and is retried on the next start.
+echo "Re-extracting contacts for entries that predate the current extraction script..."
+write_status "contacts" "Updating binding-site and interface contacts..." 0 0 0 0 false
+python cli.py reextract-contacts --upload --workers 1 || echo "WARNING: reextract-contacts exited with an error; continuing."
+
 write_status "done" "Bootstrap complete." 0 0 0 0 true
 echo "=== TubXYZ Bootstrap complete: $(date -Iseconds) ==="
 

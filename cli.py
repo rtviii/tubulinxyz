@@ -529,6 +529,57 @@ def upload_all(
         console.print(f"[red]Failed IDs:[/red] {', '.join(failed_ids)}")
 
 
+@app.command(name="reextract-contacts")
+def reextract_contacts_cmd(
+    rcsb_ids: Annotated[Optional[list[str]], typer.Argument(help="PDB IDs. Default: every entry whose extraction on disk predates the current script.")] = None,
+    force: Annotated[bool, typer.Option("--force", "-f", help="Re-extract every profile on disk, stale or not.")] = False,
+    upload: Annotated[bool, typer.Option("--upload", help="Re-upload each entry to Neo4j after patching its profile.")] = False,
+    workers: Annotated[int, typer.Option("--workers", "-w", help="Parallel extractions. Keep at 1 where memory is tight: the largest entries need several GB each.")] = 1,
+):
+    """
+    Re-run only the Mol* extraction (5A shells and typed contacts) for entries that
+    already have a profile, and patch the profile in place. No RCSB calls, no alignment.
+    """
+    from lib.etl.collector import reextract_contacts, contacts_are_stale, current_contacts_method
+
+    method = current_contacts_method()
+    if rcsb_ids:
+        todo = [r.upper() for r in rcsb_ids]
+    else:
+        profiles = sorted(GlobalOps.list_profiles())
+        todo = profiles if force else [r for r in profiles if contacts_are_stale(r, method)]
+        console.print(f"{len(todo)} of {len(profiles)} profiles to re-extract (method: {method}).", style="cyan")
+
+    if not todo:
+        console.print("[bold green]Contacts are current for every profile.[/bold green]")
+        return
+
+    def one(rcsb_id: str) -> tuple[str, bool, str]:
+        try:
+            n_sites, n_partners = reextract_contacts(rcsb_id)
+            if upload:
+                adapter = get_db_adapter()
+                adapter.add_total_structure(rcsb_id, disable_exists_check=True)
+            return (rcsb_id, True, f"{n_sites} ligand sites, {n_partners} partner contacts")
+        except Exception as e:
+            return (rcsb_id, False, str(e))
+
+    ok = 0
+    failed_ids = []
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as executor:
+        for rcsb_id, success, msg in executor.map(one, todo):
+            if success:
+                ok += 1
+                console.print(f"Re-extracted {rcsb_id}: {msg}")
+            else:
+                failed_ids.append(rcsb_id)
+                console.print(f"[red]Failed to re-extract {rcsb_id}: {msg}[/red]")
+
+    console.print(f"\n[bold]Done:[/bold] {ok} re-extracted, {len(failed_ids)} failed.")
+    if failed_ids:
+        console.print(f"[red]Failed IDs:[/red] {', '.join(failed_ids)}")
+
+
 @app.command(name="delete-one")
 def delete_one(
     rcsb_id: Annotated[str, typer.Argument(help="The 4-character PDB ID to delete.")],
