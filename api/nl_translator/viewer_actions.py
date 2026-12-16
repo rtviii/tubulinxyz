@@ -102,6 +102,12 @@ class SetChainVisibility(BaseModel):
     """Show or hide a single polymer chain."""
     auth_asym_id: str
     visible: bool
+    # The assistant's orchestrator may send two more keys, which it fills itself
+    # from the model's `on` (a structure number on stage in expert view): `view`,
+    # that number, and `rcsb_id` when the chain belongs to ANOTHER entry aligned
+    # onto the reference (auth_asym_id is then that entry's own chain). They are
+    # not declared here because this class is also rendered as a tool for the
+    # older translators; the action's args are passed on as written.
 
 
 class IsolateChain(BaseModel):
@@ -226,6 +232,13 @@ class BindingContactSpec(_FamilyValidatedSpec):
         return [_normalize_chem(x) for x in v] if isinstance(v, list) else v
 
 
+class StageChainRef(BaseModel):
+    """One chain on stage in expert view: the reference chain of the loaded
+    entry, or a chain of another entry aligned onto it."""
+    rcsb_id: str
+    auth_asym_id: str
+
+
 TrackSpec = Annotated[
     Union[VariantSpec, ModificationSpec, BindingContactSpec],
     Field(discriminator='kind'),
@@ -259,6 +272,14 @@ class AddAnnotationTrack(BaseModel):
     description: Optional[str] = Field(
         None, description="One-sentence rationale for grounding (not shown in UI)."
     )
+    # Server-filled, never written by the model: limits the track's 3D paint to
+    # these chains on stage (the model writes `on`, a structure number). Without
+    # it the track paints every visible chain of its family.
+    chains: Optional[List[StageChainRef]] = None
+    # "count": shade each position by how many records the track has there
+    # (pale = few, dark = many) instead of the one flat `color`. Variant and
+    # PTM tracks only.
+    color_by: Optional[Literal["count"]] = None
 
     @field_validator("spec", mode="before")
     @classmethod
@@ -344,6 +365,217 @@ class ShowChainInterface(BaseModel):
         default=None,
         description="Restrict contacts to these chains (e.g. the tubulin chains). Omit = every other chain.",
     )
+
+
+# ---------------------------------------------------------------------------
+# View verbs: how things are drawn, the camera, undo. Each one is a patch: it
+# changes what it names and leaves the rest of the view alone. They are kept in
+# their own registry (VIEW_VERB_MODELS) so the legacy /nl_query translators,
+# which render VIEWER_ACTION_MODELS as tools, do not pick them up.
+#
+# `auth_asym_ids` is always an explicit list on the wire. The model may write
+# "all", a family or a list under `chains`; the orchestrator resolves that
+# against the chain map before validation (see _resolve_chain_targets).
+# ---------------------------------------------------------------------------
+
+ChainReprName = Literal["cartoon", "surface", "ball_and_stick", "spacefill"]
+
+_REPR_SYNONYMS = {
+    "cartoon": "cartoon", "ribbon": "cartoon", "ribbons": "cartoon", "default": "cartoon",
+    "surface": "surface", "molecular_surface": "surface", "gaussian_surface": "surface",
+    "ball_and_stick": "ball_and_stick", "ballandstick": "ball_and_stick", "ball_stick": "ball_and_stick",
+    "sticks": "ball_and_stick", "stick": "ball_and_stick", "licorice": "ball_and_stick",
+    "spacefill": "spacefill", "space_filling": "spacefill", "spheres": "spacefill",
+    "sphere": "spacefill", "cpk": "spacefill", "vdw": "spacefill",
+}
+
+_COLOR_NAMES = {
+    "red": "#E53935", "blue": "#1E88E5", "green": "#43A047", "yellow": "#FDD835",
+    "orange": "#FB8C00", "purple": "#8E24AA", "violet": "#8E24AA", "pink": "#EC407A",
+    "magenta": "#D81B60", "cyan": "#00ACC1", "teal": "#00897B", "lime": "#C0CA33",
+    "gold": "#FFB300", "brown": "#6D4C41", "salmon": "#FF8A65", "navy": "#283593",
+    "white": "#FFFFFF", "black": "#212121", "grey": "#9E9E9E", "gray": "#9E9E9E",
+}
+_DEFAULT_COLOR_WORDS = {"default", "reset", "original", "none", "family", "auto"}
+
+
+def _normalize_repr(v: Any) -> Any:
+    if not isinstance(v, str):
+        return v
+    key = re.sub(r"[\s\-]+", "_", v.strip().lower())
+    return _REPR_SYNONYMS.get(key, key)
+
+
+def _normalize_color_or_default(v: Any) -> Optional[str]:
+    """'#RRGGBB' for a hex or a plain colour name; None for the family default.
+    Unlike a track colour this is the whole point of the action, so an
+    unrecognized colour is an error rather than a silent grey."""
+    if v is None:
+        return None
+    if not isinstance(v, str):
+        raise ValueError("color must be a string")
+    s = v.strip().lower()
+    if s in _DEFAULT_COLOR_WORDS or not s:
+        return None
+    if s in _COLOR_NAMES:
+        return _COLOR_NAMES[s]
+    body = s[1:] if s.startswith("#") else s
+    if re.fullmatch(r"[0-9a-f]{3}", body):
+        body = "".join(c * 2 for c in body)
+    if re.fullmatch(r"[0-9a-f]{6}", body):
+        return "#" + body.upper()
+    raise ValueError(f"unrecognized color: {v!r}")
+
+
+class SetChainRepresentation(BaseModel):
+    """Change how one or more chains are drawn; colour and visibility are kept."""
+    auth_asym_ids: List[str] = Field(..., min_length=1)
+    representation: ChainReprName
+
+    @field_validator("representation", mode="before")
+    @classmethod
+    def _v_repr(cls, v: Any) -> Any:
+        return _normalize_repr(v)
+
+
+class SetChainColor(BaseModel):
+    """Colour one or more chains. color=None restores the family colour."""
+    auth_asym_ids: List[str] = Field(..., min_length=1)
+    color: Optional[str] = None
+
+    @field_validator("color", mode="before")
+    @classmethod
+    def _v_color(cls, v: Any) -> Optional[str]:
+        return _normalize_color_or_default(v)
+
+
+class SetLigandVisibility(BaseModel):
+    """Show or hide every copy of a ligand; chemical_id 'ALL' means every ligand."""
+    chemical_id: str
+    visible: bool
+
+    @field_validator("chemical_id", mode="before")
+    @classmethod
+    def _v_chem(cls, v: Any) -> Any:
+        return _normalize_chem(v)
+
+
+class ShowResidues(BaseModel):
+    """Draw a residue range of a chain on top of the current view and keep it
+    until ClearShownResidues. Author numbering, as the user gave it."""
+    auth_asym_id: str
+    start: int
+    end: int
+    representation: ChainReprName = "ball_and_stick"
+
+    @field_validator("representation", mode="before")
+    @classmethod
+    def _v_repr(cls, v: Any) -> Any:
+        return _normalize_repr(v)
+
+
+class ResidueTarget(BaseModel):
+    """Residues of one chain: a list of the structure's own residue numbers,
+    residue types (three-letter codes), or both (then both must hold)."""
+    auth_asym_id: str
+    auth_seq_ids: Optional[List[int]] = None
+    residue_names: Optional[List[str]] = None
+    color: Optional[str] = None  # "#RRGGBB" for this target alone (colour by value); else the action's colour
+    # Set on a target that is a chain of ANOTHER entry on stage (aligned onto the
+    # reference): auth_asym_id and auth_seq_ids are then that entry's own. Absent
+    # for the loaded structure. `view` is the structure's number on stage.
+    rcsb_id: Optional[str] = None
+    view: Optional[int] = None
+
+
+class StyleResidues(BaseModel):
+    """Draw residue SETS on top of the current view and keep them until
+    ClearShownResidues. This is the resolved form the viewer takes; the model
+    writes {result, site_of, residue_names, start, end, chains} and
+    selection.resolve_style_residues turns that into `targets`."""
+    targets: List[ResidueTarget] = Field(..., min_length=1)
+    representation: ChainReprName = "ball_and_stick"
+    color: Optional[str] = None
+    color_by: Optional[str] = None  # set when the targets carry their own colours ("count")
+    contact: Optional[str] = None   # "interacting" when a site_of set holds only the typed contacts
+    label: Optional[str] = None
+    note: Optional[str] = None
+
+    @field_validator("representation", mode="before")
+    @classmethod
+    def _v_repr(cls, v: Any) -> Any:
+        r = _normalize_repr(v)
+        return "ball_and_stick" if r == "cartoon" else r  # a cartoon fragment would sit inside the chain's own
+
+    @field_validator("color", mode="before")
+    @classmethod
+    def _v_color(cls, v: Any) -> Optional[str]:
+        return _normalize_color_or_default(v)
+
+
+class IsolateResidues(StyleResidues):
+    """Show ONLY these residue sets: they are drawn as StyleResidues draws them,
+    and every chain is hidden, with every ligand that is not in `keep_ligands`
+    ("all", or chemical ids). Same resolved form as StyleResidues. A cartoon is
+    allowed here, since the chain's own is hidden."""
+    keep_ligands: Union[Literal["all"], List[str]] = Field(default_factory=list)
+
+    @field_validator("representation", mode="before")
+    @classmethod
+    def _v_repr(cls, v: Any) -> Any:
+        return _normalize_repr(v)
+
+
+class ClearShownResidues(BaseModel):
+    """Remove everything ShowResidues and StyleResidues drew."""
+    pass
+
+
+class RotateCamera(BaseModel):
+    """Turn the view about a screen axis. y: left/right (positive = to the right),
+    x: up/down (positive = top toward the viewer), z: roll."""
+    axis: Literal["x", "y", "z"] = "y"
+    degrees: float = Field(90, ge=-360, le=360)
+
+
+class ZoomCamera(BaseModel):
+    """factor > 1 zooms in, < 1 zooms out."""
+    factor: float = Field(..., gt=0.1, le=10)
+
+
+class SetSpin(BaseModel):
+    """Start or stop a slow continuous rotation."""
+    enabled: bool = True
+
+
+class ResetView(BaseModel):
+    """Back to the default view: default styles and colours, nothing extra drawn,
+    everything visible, no spin, camera reset."""
+    pass
+
+
+class UndoLastChange(BaseModel):
+    """Undo the previous view change."""
+    pass
+
+
+VIEW_VERB_MODELS: List[Type[BaseModel]] = [
+    SetChainRepresentation,
+    SetChainColor,
+    SetLigandVisibility,
+    ShowResidues,
+    StyleResidues,
+    IsolateResidues,
+    ClearShownResidues,
+    RotateCamera,
+    ZoomCamera,
+    SetSpin,
+    ResetView,
+    UndoLastChange,
+]
+
+# Verbs whose chain argument is resolved from "all" / a family / a list.
+CHAIN_TARGET_VERBS = {"SetChainRepresentation", "SetChainColor"}
 
 
 # ---------------------------------------------------------------------------
