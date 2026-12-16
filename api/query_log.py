@@ -20,8 +20,17 @@ def _log_path() -> Path:
     return Path(os.environ.get("TUBETL_DATA") or ".") / "query_log.jsonl"
 
 
-def log_query(source: str, text: str, context: Optional[dict[str, Any]] = None) -> None:
-    """Append one query record to the JSONL log. Swallows all errors."""
+def log_query(
+    source: str,
+    text: str,
+    context: Optional[dict[str, Any]] = None,
+    result: Optional[dict[str, Any]] = None,
+) -> None:
+    """Append one query record to the JSONL log. Swallows all errors.
+
+    `result`, when given, records what came back (outcome, model, latency, tool
+    trace) under its own key, so a log line can later serve as an eval case
+    instead of being just the question."""
     try:
         rec = {
             "ts": datetime.now(timezone.utc).isoformat(),
@@ -29,6 +38,8 @@ def log_query(source: str, text: str, context: Optional[dict[str, Any]] = None) 
             "text": text,
             "context": context or {},
         }
+        if result is not None:
+            rec["result"] = result
         p = _log_path()
         p.parent.mkdir(parents=True, exist_ok=True)
         with p.open("a", encoding="utf-8") as f:
