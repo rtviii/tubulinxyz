@@ -15,7 +15,7 @@ internally from the flat args before delegating to the existing query layer.
 from __future__ import annotations
 
 from collections import Counter
-from typing import Any, Callable, Dict, List, Optional, Tuple, Type
+from typing import Any, Callable, Dict, List, Literal, Optional, Tuple, Type
 
 from pydantic import BaseModel, Field
 
@@ -44,15 +44,17 @@ _MAX_POSITIONS = 60
 
 class FindStructuresArgs(BaseModel):
     """Filter the PDB structure catalogue. All fields optional; AND-combined."""
-    search: Optional[str] = Field(None, description="Free-text search over title/keywords")
+    search: Optional[str] = Field(None, description="Free-text match on title, keywords, organism names and citation authors. For an author pass the surname only, e.g. 'Oliva'.")
     has_ligand_ids: Optional[List[str]] = Field(None, description="PDB chem comp ids that must be bound, e.g. ['TA1','GTP']")
     has_polymer_family: Optional[List[str]] = Field(None, description="Exact family enums, AND-combined, e.g. ['tubulin_alpha','tubulin_beta'] or ['map_eb_family']")
     has_any_map: Optional[bool] = Field(None, description="True -> only structures containing ANY MAP (any map_* family). Use for 'structures with MAPs'; do NOT list every map family in has_polymer_family (that ANDs them).")
     has_isotype: Optional[List[str]] = Field(None, description="Isotype codes, e.g. ['TUBB3']")
     source_organism_ids: Optional[List[int]] = Field(None, description="NCBI tax ids, e.g. [9606]")
     exp_method: Optional[List[str]] = Field(None, description="e.g. ['ELECTRON MICROSCOPY','X-RAY DIFFRACTION']")
-    resolution_max: Optional[float] = Field(None, description="Best (highest) acceptable resolution in Angstroms; LOWER is better")
-    year_min: Optional[int] = None
+    resolution_max: Optional[float] = Field(None, description="Keep structures at this resolution or BETTER (<= this many Angstroms; LOWER is better)")
+    resolution_min: Optional[float] = Field(None, description="Keep structures at this resolution or WORSE (>= this many Angstroms)")
+    year_min: Optional[int] = Field(None, description="Published in this year or later")
+    year_max: Optional[int] = Field(None, description="Published in this year or earlier")
     has_variants: Optional[bool] = None
 
 
@@ -77,6 +79,7 @@ class GetBindingSiteArgs(BaseModel):
     source of binding residues — never recall them from memory."""
     chemical_id: str = Field(..., description="PDB chem comp id, e.g. 'TA1', 'GTP', 'LOC'")
     family: str = Field(..., description="e.g. 'tubulin_beta'")
+    contact: Literal["shell", "interacting"] = Field("shell", description='"shell" (default) = every residue within 5 A. "interacting" = only residues that make a typed contact (hydrogen bond, hydrophobic, ionic, pi, halogen, metal, water bridge, covalent); use it when the user says bonded / interacting / in contact / makes contacts rather than near or around.')
 
 
 class GetPartnerBindingSiteArgs(BaseModel):
@@ -85,6 +88,7 @@ class GetPartnerBindingSiteArgs(BaseModel):
     source of MAP-on-tubulin interface residues — never recall them from memory."""
     map_family: str = Field(..., description="MAP family enum, e.g. 'map_eb_family', 'map_stathmin', 'map_kinesin13'")
     tubulin_family: str = Field(..., description="Tubulin family the interface is reported ON, e.g. 'tubulin_beta', 'tubulin_alpha'")
+    contact: Literal["shell", "interacting"] = Field("shell", description='"shell" (default) = every residue within 5 A. "interacting" = only residues that make a typed contact (hydrogen bond, hydrophobic, ionic, pi, halogen, metal, water bridge, covalent); use it when the user says bonded / interacting / in contact / makes contacts rather than near or around.')
 
 
 class CountModificationsArgs(BaseModel):
@@ -94,7 +98,8 @@ class CountModificationsArgs(BaseModel):
     modification_types: Optional[List[str]] = Field(None, description="e.g. ['phosphorylation','acetylation','polyglutamylation']")
     species_tax_ids: Optional[List[int]] = Field(None, description="NCBI tax ids; modifications carry tax_id directly")
     position_range: Optional[Tuple[int, int]] = Field(None, description="[min,max] master positions, inclusive")
-    positions: Optional[List[int]] = Field(None, description="Explicit master positions (e.g. a binding site)")
+    positions: Optional[List[int]] = Field(None, description="Explicit master positions")
+    positions_from: Optional[str] = Field(None, description="The `id` of an earlier result (e.g. 'L1'): restrict to THAT lookup's positions. Use this instead of copying numbers into `positions`.")
     phenotype_contains: Optional[List[str]] = Field(None, description="Case-insensitive phenotype substrings")
 
 
@@ -105,7 +110,8 @@ class CountVariantsArgs(BaseModel):
     species_tax_ids: Optional[List[int]] = Field(None, description="NCBI tax ids (structural variants only)")
     species_names: Optional[List[str]] = Field(None, description="Text species match for literature variants, e.g. ['H. sapiens']")
     position_range: Optional[Tuple[int, int]] = None
-    positions: Optional[List[int]] = Field(None, description="Explicit master positions (e.g. a binding site); ANDed with position_range. Use to scope a count to a site.")
+    positions: Optional[List[int]] = Field(None, description="Explicit master positions; ANDed with position_range.")
+    positions_from: Optional[str] = Field(None, description="The `id` of an earlier result (e.g. 'L1'): restrict to THAT lookup's positions. Use this instead of copying numbers into `positions`.")
     wild_type_aas: Optional[List[str]] = None
     observed_aas: Optional[List[str]] = None
     phenotype_contains: Optional[List[str]] = None
@@ -118,6 +124,7 @@ class GetBindingContactsArgs(BaseModel):
     family: str
     chemical_ids: List[str] = Field(..., description="e.g. ['TA1','GTP']")
     structure_ids: Optional[List[str]] = Field(None, description="Restrict to specific PDB ids")
+    contact: Literal["shell", "interacting"] = Field("shell", description='"shell" (default) = every residue within 5 A. "interacting" = only residues that make a typed contact (hydrogen bond, hydrophobic, ionic, pi, halogen, metal, water bridge, covalent); use it when the user says bonded / interacting / in contact / makes contacts rather than near or around.')
 
 
 class GetFacetsArgs(BaseModel):
@@ -135,6 +142,7 @@ def _summarize_positions(recs: List[Dict[str, Any]], type_key: Optional[str]) ->
     positions = [r["master_index"] for r in recs]
     total_records = sum(r.get("match_count", 0) for r in recs)
     by_type: Dict[str, int] = {}
+    positions_of_type: Dict[str, set] = {}
     if type_key:
         counter: Counter = Counter()
         for r in recs:
@@ -142,17 +150,34 @@ def _summarize_positions(recs: List[Dict[str, Any]], type_key: Optional[str]) ->
                 v = rec.get(type_key)
                 if v:
                     counter[v] += 1
+                    positions_of_type.setdefault(v, set()).add(r["master_index"])
         by_type = dict(counter.most_common())
     out: Dict[str, Any] = {
         "distinct_positions": len(positions),
         "total_records": total_records,
-        "positions": sorted(positions)[:_MAX_POSITIONS],
-        "truncated_positions": len(positions) > _MAX_POSITIONS,
+        **_capped_positions(positions),
     }
     if positions:
         out["position_range"] = [min(positions), max(positions)]
+        # Records per position, for colouring a drawn set by value. Private (the
+        # "_" prefix keeps it from the model), like _positions.
+        out["_position_counts"] = {r["master_index"]: r.get("match_count", 0) for r in recs}
     if by_type:
         out["by_type"] = by_type
+        if len(by_type) > 1:  # distinct positions per type (records can pile up on one position)
+            out["positions_by_type"] = {t: len(positions_of_type[t]) for t in by_type}
+    return out
+
+
+def _capped_positions(positions: List[int]) -> Dict[str, Any]:
+    """`positions` as the model sees them (capped), plus the complete list under
+    the private `_positions` key when the cap bit. Keys starting with "_" never
+    reach the model; they let a later lookup scope itself to the WHOLE set
+    (positions_from) rather than to the truncated sample."""
+    full = sorted(set(positions))
+    out: Dict[str, Any] = {"positions": full[:_MAX_POSITIONS], "truncated_positions": len(full) > _MAX_POSITIONS}
+    if len(full) > _MAX_POSITIONS:
+        out["_positions"] = full
     return out
 
 
@@ -219,7 +244,9 @@ def find_structures(a: FindStructuresArgs) -> Dict[str, Any]:
         source_organism_ids=a.source_organism_ids,
         exp_method=a.exp_method,
         resolution_max=a.resolution_max,
+        resolution_min=a.resolution_min,
         year_min=a.year_min,
+        year_max=a.year_max,
         has_variants=a.has_variants,
     )
     resp = db_reader.list_structures(filters)
@@ -281,27 +308,34 @@ def resolve_structure(a: ResolveStructureArgs) -> Dict[str, Any]:
     return {"found": True, "rcsb_id": rep[0], "auth_asym_id": rep[1]}
 
 
+def _top_position(r: Any) -> Dict[str, Any]:
+    """One consensus position for the model: frequency, and the kinds of contact it
+    makes (most common first) when the entries carry typed contacts."""
+    out: Dict[str, Any] = {"master_index": r.master_index, "frequency": round(r.frequency, 3)}
+    if r.interactions:
+        out["contacts"] = [k for k, _ in sorted(r.interactions.items(), key=lambda kv: -kv[1])]
+    return out
+
+
 def get_binding_site(a: GetBindingSiteArgs) -> Dict[str, Any]:
-    site = db_reader.get_canonical_binding_site(a.chemical_id, a.family)
+    site = db_reader.get_canonical_binding_site(a.chemical_id, a.family, contact=a.contact)
     if site is None:
-        return {"found": False, "chemical_id": a.chemical_id.upper(), "family": a.family}
+        return {"found": False, "chemical_id": a.chemical_id.upper(), "family": a.family, "contact": a.contact}
     residues = sorted(site.residues, key=lambda r: r.frequency, reverse=True)
     return {
         "found": True,
         "chemical_id": site.chemical_id,
         "chemical_name": site.chemical_name,
         "family": site.family,
+        "contact": site.contact,
         "structure_count": site.structure_count,
-        "positions": sorted(r.master_index for r in site.residues)[:_MAX_POSITIONS],
-        "top_positions": [
-            {"master_index": r.master_index, "frequency": round(r.frequency, 3)}
-            for r in residues[:_SAMPLE]
-        ],
+        **_capped_positions([r.master_index for r in site.residues]),
+        "top_positions": [_top_position(r) for r in residues[:_SAMPLE]],
     }
 
 
 def get_partner_binding_site(a: GetPartnerBindingSiteArgs) -> Dict[str, Any]:
-    site = db_reader.get_canonical_partner_site(a.map_family, a.tubulin_family)
+    site = db_reader.get_canonical_partner_site(a.map_family, a.tubulin_family, contact=a.contact)
     if site is None:
         return {
             "found": False,
@@ -315,12 +349,10 @@ def get_partner_binding_site(a: GetPartnerBindingSiteArgs) -> Dict[str, Any]:
         "map_family": site.map_family,
         "tubulin_family": site.tubulin_family,
         "family": site.tubulin_family,  # harvest join key -- MUST be the tubulin family
+        "contact": site.contact,
         "structure_count": site.structure_count,
-        "positions": sorted(r.master_index for r in site.residues)[:_MAX_POSITIONS],
-        "top_positions": [
-            {"master_index": r.master_index, "frequency": round(r.frequency, 3)}
-            for r in residues[:_SAMPLE]
-        ],
+        **_capped_positions([r.master_index for r in site.residues]),
+        "top_positions": [_top_position(r) for r in residues[:_SAMPLE]],
     }
 
 
@@ -364,6 +396,7 @@ def get_binding_contacts(a: GetBindingContactsArgs) -> Dict[str, Any]:
         family=a.family,
         chemical_ids=a.chemical_ids,
         structure_ids=a.structure_ids,
+        contact=a.contact,
     )
     recs = resolve_binding_contact_track(spec)
     out = _summarize_positions(recs, type_key="chemical_id")

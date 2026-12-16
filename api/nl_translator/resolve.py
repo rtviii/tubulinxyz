@@ -148,6 +148,35 @@ def resolve_contacting_chain(
     return str(rec["chain"]) if rec and rec["chain"] else None
 
 
+_ORGANISM_NAME_CYPHER = """
+MATCH (e:PolypeptideEntity {parent_rcsb_id: $rcsb})
+WHERE $chain IN coalesce(e.pdbx_strand_ids, [])
+RETURN e.src_organism_names AS names
+LIMIT 1
+"""
+
+
+def chain_organism_name(rcsb: str, chain: Optional[str]) -> Optional[str]:
+    """Source-organism name of one chain's entity ("Homo sapiens"), or None.
+    Read off the entity, not the structure: a lattice can mix organisms."""
+    if not rcsb or not chain:
+        return None
+    try:
+        with db_reader.adapter.driver.session() as session:
+            rec = session.run(_ORGANISM_NAME_CYPHER, rcsb=rcsb.upper(), chain=chain).single()
+    except Exception:
+        return None
+    names = (rec["names"] if rec else None) or []
+    return pretty_organism(names[0]) if names else None
+
+
+def pretty_organism(name: Optional[str]) -> Optional[str]:
+    """'HOMO SAPIENS' -> 'Homo sapiens'; names already in mixed case are left alone."""
+    if not name:
+        return None
+    return name.capitalize() if name.isupper() else name
+
+
 # ---------------------------------------------------------------------------
 # Card-level resolution
 # ---------------------------------------------------------------------------
@@ -254,6 +283,8 @@ def resolve_response(resp: GlobalNLResponse) -> GlobalNLResponse:
 __all__ = [
     "resolve_representative",
     "resolve_contacting_chain",
+    "chain_organism_name",
+    "pretty_organism",
     "resolve_card",
     "resolve_response",
     "invalidate_resolve_cache",
