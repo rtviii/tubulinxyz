@@ -32,7 +32,7 @@ storage half.
 | Graph edge | `(NonpolymerInstance)-[:NEAR_POLYMER]->(PolypeptideInstance)` | `(PolypeptideInstance{map})-[:PARTNER_NEAR_POLYMER]->(PolypeptideInstance{tubulin})` |
 | Edge payload | `residues_json` (tubulin residues) + `residue_count` | identical |
 | Canonical aggregation | `get_canonical_binding_site(chemical_id, family)` | `get_canonical_partner_site(map_family, tubulin_family)` -- keyed by BOTH families |
-| Per-structure dedup | per-record (has a frequency>1.0 bug) | per-structure (fixed) |
+| Per-structure dedup | per-structure (fixed 2026-12-02; was per-record, frequency > 1.0) | per-structure (fixed) |
 | Min-count gate | none | `MIN_PARTNER_STRUCTURES = 5` |
 | REST | `GET /ligands/canonical-site/{chemical_id}/{family}` | `GET /partners/canonical-site/{map_family}/{tubulin_family}` |
 | Per-structure REST | `GET /ligands/neighborhoods/...` (exists) | not built (deferred) |
@@ -53,12 +53,19 @@ water "chains" are never seeded), then buckets the neighbouring protein residues
 chain. It emits one `PartnerContact{partner_auth_asym_id, contacted_auth_asym_id,
 contact_residues}` per (seed chain -> neighbour chain) pair, BOTH directions.
 
-- Decision: simple 5A shell, not typed `InteractionsProvider` (`extract_ixs.tsx`). The
-  canonical footprint is a residue set; interaction types (H-bond/hydrophobic/...) would
-  be thrown away, and `extract_ixs.tsx` needs the heavy headless gl stack and is single-
-  target per run. This is a true 1:1 mirror of `extractLigandNeighborhood`. (Revisit if
-  shell noise -- "near but not contacting" -- proves too high; see
-  `notes`/`reference_molstar_interchain_bonds.md` for the typed-contacts upgrade path.)
+- Decision, revised 2026-12-02: the 5A shell stays as the superset, and every shell
+  residue also carries `interactions`, the kinds of contact it makes with the seed chain
+  (ligand sites the same): Mol*'s eight non-covalent kinds, all providers on with default
+  limits, computed per 5A neighbourhood (flat memory on the lattice entries), plus
+  `water_bridge` (one water hydrogen-bonded to both sides) and `covalent` (struct_conn;
+  between two protein chains disulfides only, since plain `covale` records between chains
+  are mostly modelling artefacts). `[]` = near, no contact. The file carries
+  `interactions_method`; bump it in the script whenever what is computed changes, and
+  `cli.py reextract-contacts` (run by the bootstrap) brings older entries up to date.
+- Decision 2026-12-02: the shell is seeded on the seed chain's POLYMER atoms only. Ligands,
+  ions, buffer molecules and waters that carry the chain's id used to count as the chain
+  (waters alone added up to 7 residues to an X-ray interface; 4O2B stathmin footprint
+  116 -> 106 residues).
 - Decision: extraction is FAMILY-BLIND. The `.tsx` has no HMM/family knowledge (that lives
   only in Python). So it emits all inter-chain protein contacts and the collector decides
   which side is a MAP and which is tubulin. Both directions are emitted; the collector
@@ -186,7 +193,7 @@ feature, deferred.
    none.
 3. Distinct edge label (`PARTNER_NEAR_POLYMER`) to protect the ligand queries.
 4. Canonical query keyed by TWO families, not chemical_id + one.
-5. Per-structure dedup is FIXED here but the ligand reader still has the per-record bug.
+5. Per-structure dedup: both readers now group by `rcsb_id` first (the ligand reader since 2026-12-02).
 6. A min-structure gate exists here; ligands have none.
 7. Tool result `family` is the tubulin (contacted) family, an alias chosen for the harvest
    join; the ligand tool's `family` is the contacted family too, but there it is also the
@@ -194,11 +201,14 @@ feature, deferred.
 
 ## Things to revisit in the rework
 
-- Simple 5A shell vs typed interactions. If the shell admits too many "near but not
-  contacting" residues, switch the extraction to `InteractionsProvider` (see
-  `extract_ixs.tsx`, currently experimental/unused) and/or filter by contact count.
-- Fix the per-record dedup bug in the LIGAND `get_canonical_binding_site` too (we only
-  fixed the partner copy). Same per-rcsb_id grouping applies.
+- DONE 2026-12-02: typed interactions on top of the 5A shell (see layer 1). Readers take
+  `contact="shell" | "interacting"` (`_aggregate_site` in `db_lib_reader.py`), the two
+  canonical-site routes and the binding-contacts track spec pass it through.
+- DONE 2026-12-02: the per-record dedup bug in the LIGAND `get_canonical_binding_site` is
+  fixed with the same per-rcsb_id grouping. The ligand reader keeps no minimum-support gate
+  (528 of 589 ligand-family pairs on alpha/beta come from a single entry); callers show N.
+- State, findings and what is left of the typed-contacts work:
+  `/Users/rtviii/notes/tubulinxyz/typed_contacts_plan.md`.
 - `MIN_PARTNER_STRUCTURES = 5` is a guess. Tune per family; some well-populated families
   could justify a lower bar, sparse ones a higher one.
 - Per-structure partner neighborhoods endpoint + a `usePartnerBindingSite` expert hook are

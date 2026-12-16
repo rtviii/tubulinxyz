@@ -1,7 +1,7 @@
 # api/routers/router_ligands.py
 from fastapi import APIRouter, Query, HTTPException
-from typing import Optional, List
-from neo4j_tubxz.db_lib_reader import db_reader
+from typing import Optional, List, Literal
+from neo4j_tubxz.db_lib_reader import db_reader, CONTACT_KINDS
 from neo4j_tubxz.models import (
     LigandFilters,
     LigandListResponse,
@@ -55,7 +55,20 @@ def ligand_options(
     response_model=CanonicalBindingSite,
     operation_id="get_canonical_binding_site",
 )
-def get_canonical_binding_site(chemical_id: str, family: str):
+def get_canonical_binding_site(
+    chemical_id: str,
+    family: str,
+    contact: Literal["shell", "interacting"] = Query(
+        "shell",
+        description="shell: positions within 5A of the ligand. interacting: only positions "
+        "that make a typed contact with it.",
+    ),
+    kinds: Optional[List[str]] = Query(
+        None,
+        description="With contact=interacting, the kinds of contact that count "
+        f"(default: any). One or more of: {', '.join(CONTACT_KINDS)}.",
+    ),
+):
     """
     Aggregate binding site for a ligand across all structures of a given family.
 
@@ -65,8 +78,15 @@ def get_canonical_binding_site(chemical_id: str, family: str):
 
     Useful for painting a "canonical" binding site heatmap onto any structure,
     even if that particular structure doesn't have the ligand bound.
+
+    Each position also lists the kinds of contact it makes and in how many
+    structures (`interactions`). With contact=interacting, `structure_count` is the
+    number of structures that carry typed contacts, and positions that are near the
+    ligand but make no contact are left out.
     """
-    result = db_reader.get_canonical_binding_site(chemical_id, family)
+    if kinds and (bad := sorted(set(kinds) - set(CONTACT_KINDS))):
+        raise HTTPException(400, f"Unknown contact kind(s): {', '.join(bad)}. Known: {', '.join(CONTACT_KINDS)}.")
+    result = db_reader.get_canonical_binding_site(chemical_id, family, contact=contact, kinds=kinds)
     if result is None:
         raise HTTPException(
             404,

@@ -3,7 +3,7 @@
 Pydantic models for API request/response contracts.
 """
 
-from typing import Any, Optional, List, Generic, TypeVar
+from typing import Any, Dict, Optional, List, Generic, TypeVar
 from pydantic import BaseModel, Field, field_validator
 from enum import Enum
 
@@ -346,6 +346,10 @@ class CanonicalBindingSiteResidue(BaseModel):
     master_index: int
     count: int           # how many structures had this position in the binding site
     frequency: float     # count / structure_count
+    # kind of typed contact -> number of structures in which the position makes it
+    # (hydrogen_bond, hydrophobic, water_bridge, covalent, ...). Empty when no
+    # structure carries typed contacts for the position.
+    interactions: Dict[str, int] = {}
 
 class CanonicalBindingSite(BaseModel):
     """Aggregated binding site for a ligand across all structures of a given family."""
@@ -353,6 +357,10 @@ class CanonicalBindingSite(BaseModel):
     chemical_name: Optional[str] = None
     family: str
     structure_count: int
+    # "shell": positions within 5A. "interacting": positions making a typed contact;
+    # structure_count is then the number of structures that carry typed contacts.
+    contact: str = "shell"
+    typed_structure_count: int = 0
     residues: List[CanonicalBindingSiteResidue]
 
 
@@ -366,4 +374,6 @@ class CanonicalPartnerSite(BaseModel):
     map_family: str
     tubulin_family: str
     structure_count: int
+    contact: str = "shell"
+    typed_structure_count: int = 0
     residues: List[CanonicalBindingSiteResidue]

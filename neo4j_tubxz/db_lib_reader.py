@@ -6,7 +6,7 @@ Uses the query builders for filter logic.
 
 import json
 import sys
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Tuple
 from neo4j import ManagedTransaction, Transaction
 
 # Add this import at the top of db_lib_builder.py
@@ -48,6 +48,89 @@ from collections import Counter
 # Below this, get_canonical_partner_site returns None and the assistant falls back
 # to the honest "only seen in N structures, here's how to browse" path.
 MIN_PARTNER_STRUCTURES = 5
+
+# Kinds of typed contact a shell residue can carry (see BindingSiteResidue.interactions).
+CONTACT_KINDS = (
+    "hydrogen_bond", "weak_hydrogen_bond", "ionic", "cation_pi", "pi_stacking",
+    "halogen_bond", "hydrophobic", "metal_coordination", "water_bridge", "covalent",
+)
+CONTACT_MODES = ("shell", "interacting")
+
+
+def _aggregate_site(
+    records: List[Tuple[str, Optional[str]]],
+    contact: str = "shell",
+    kinds: Optional[List[str]] = None,
+) -> Tuple[int, int, List[CanonicalBindingSiteResidue]]:
+    """Per-entry aggregation shared by the ligand and the partner consensus site.
+
+    `records` are (rcsb_id, residues_json) pairs, one per edge. A position is counted
+    once per entry however many copies of the ligand or partner touch it.
+
+    contact="shell": a position counts when it is within 5A (today's definition);
+    every entry with a master-mapped shell residue is in the denominator.
+    contact="interacting": a position counts when it makes at least one typed contact
+    (one of `kinds` when given, any kind otherwise). Only entries whose residues carry
+    `interactions` are used, in the numerator and the denominator, so entries extracted
+    before typed contacts existed do not read as "no contact".
+
+    Returns (structure_count, typed_structure_count, residues). Each residue carries
+    `interactions`: kind -> number of entries in which the position makes it.
+    """
+    wanted = set(kinds) if kinds else None
+    shell_by_entry: Dict[str, set] = {}
+    kinds_by_entry: Dict[str, Dict[int, set]] = {}
+    typed_entries: set = set()
+
+    for rcsb_id, residues_json in records:
+        if not residues_json:
+            continue
+        for res in json.loads(residues_json):
+            mi = res.get("master_index")
+            if mi is None:
+                continue
+            shell_by_entry.setdefault(rcsb_id, set()).add(mi)
+            ixs = res.get("interactions")
+            if ixs is None:
+                continue
+            typed_entries.add(rcsb_id)
+            if wanted is not None:
+                ixs = [k for k in ixs if k in wanted]
+            if ixs:
+                kinds_by_entry.setdefault(rcsb_id, {}).setdefault(mi, set()).update(ixs)
+
+    typed_entries &= set(shell_by_entry)
+    typed_structure_count = len(typed_entries)
+
+    kind_counter: Dict[int, Counter] = {}
+    interacting_counter: Counter = Counter()
+    for rcsb_id in typed_entries:
+        for mi, ks in kinds_by_entry.get(rcsb_id, {}).items():
+            interacting_counter[mi] += 1
+            kind_counter.setdefault(mi, Counter()).update(ks)
+
+    if contact == "interacting":
+        structure_count = typed_structure_count
+        position_counter = interacting_counter
+    else:
+        structure_count = len(shell_by_entry)
+        position_counter = Counter()
+        for indices in shell_by_entry.values():
+            position_counter.update(indices)
+
+    if structure_count == 0:
+        return 0, typed_structure_count, []
+
+    residues = [
+        CanonicalBindingSiteResidue(
+            master_index=mi,
+            count=cnt,
+            frequency=cnt / structure_count,
+            interactions=dict(sorted(kind_counter.get(mi, {}).items())),
+        )
+        for mi, cnt in sorted(position_counter.items())
+    ]
+    return structure_count, typed_structure_count, residues
 
 
 sys.dont_write_bytecode = True
@@ -635,12 +718,27 @@ ORDER BY c.chemical_id
             return session.execute_read(run_query)
 
     def get_canonical_binding_site(
-        self, chemical_id: str, family: str
+        self,
+        chemical_id: str,
+        family: str,
+        contact: str = "shell",
+        kinds: Optional[List[str]] = None,
     ) -> Optional[CanonicalBindingSite]:
         """
         Aggregate binding sites for a given ligand across all structures
         where it contacts a polymer of the specified family.
         Returns per-master-index frequencies.
+
+        Per-structure dedup (same rule as get_canonical_partner_site): the query
+        returns one record per (ligand instance, polymer chain) edge, so a
+        master_index is counted once per structure however many copies of the ligand
+        contact it. frequency = fraction of structures containing the ligand in which
+        any copy contacts the position, always in [0, 1]. No minimum-support gate:
+        most compounds occur in one or two entries, so structure_count is returned
+        and the caller shows it.
+
+        `contact` and `kinds`: see _aggregate_site. "shell" is the 5A definition,
+        "interacting" keeps positions that make a typed contact.
         """
         query = """
         MATCH (li:NonpolymerInstance)-[:INSTANCE_OF]->(ne:NonpolymerEntity)
@@ -663,57 +761,30 @@ ORDER BY c.chemical_id
                 if not records:
                     return None
 
-                chemical_name = records[0]["chemical_name"]
-
-                # Track which structures contributed and count per master_index
-                structures_seen = set()
-                master_index_counter: Counter = Counter()
-
-                for r in records:
-                    rcsb_id = r["rcsb_id"]
-                    residues_json = r["residues_json"]
-                    if not residues_json:
-                        continue
-
-                    raw_residues = json.loads(residues_json)
-                    # Collect unique master indices for this structure+chain combo
-                    # to avoid double-counting if a ligand contacts the same
-                    # master position through multiple atoms
-                    local_indices = set()
-                    for res in raw_residues:
-                        mi = res.get("master_index")
-                        if mi is not None:
-                            local_indices.add(mi)
-
-                    structures_seen.add(rcsb_id)
-                    for mi in local_indices:
-                        master_index_counter[mi] += 1
-
-                structure_count = len(structures_seen)
+                structure_count, typed_count, residues = _aggregate_site(
+                    [(r["rcsb_id"], r["residues_json"]) for r in records], contact, kinds
+                )
                 if structure_count == 0:
                     return None
 
-                residues = [
-                    CanonicalBindingSiteResidue(
-                        master_index=mi,
-                        count=cnt,
-                        frequency=cnt / structure_count,
-                    )
-                    for mi, cnt in sorted(master_index_counter.items())
-                ]
-
                 return CanonicalBindingSite(
                     chemical_id=chemical_id.upper(),
-                    chemical_name=chemical_name,
+                    chemical_name=records[0]["chemical_name"],
                     family=family,
                     structure_count=structure_count,
+                    typed_structure_count=typed_count,
+                    contact=contact,
                     residues=residues,
                 )
 
             return session.execute_read(run_query)
 
     def get_canonical_partner_site(
-        self, map_family: str, tubulin_family: str
+        self,
+        map_family: str,
+        tubulin_family: str,
+        contact: str = "shell",
+        kinds: Optional[List[str]] = None,
     ) -> Optional[CanonicalPartnerSite]:
         """
         Aggregate the tubulin interface residues contacted by a MAP family across all
@@ -725,11 +796,13 @@ ORDER BY c.chemical_id
 
         Per-structure dedup: a master_index is counted once per structure regardless
         of how many MAP instances/chains contact it, so frequency stays in [0, 1]
-        (the ligand aggregator counts per-record and can exceed 1.0; MAPs hit the
-        multi-instance case far more often, so this copy dedups by structure first).
+        (the ligand aggregator follows the same rule; MAPs hit the
+        multi-instance case far more often).
 
         Returns None below MIN_PARTNER_STRUCTURES contributing structures -- a single
         observation is not a canonical site. Families are matched exactly (no .upper()).
+
+        `contact` and `kinds`: see _aggregate_site.
         """
         query = """
         MATCH (mi:PolypeptideInstance)-[:INSTANCE_OF]->(me:PolypeptideEntity {family: $map_family})
@@ -750,45 +823,18 @@ ORDER BY c.chemical_id
                 if not records:
                     return None
 
-                # Group master indices by structure so each master_index is counted
-                # at most once per structure (true per-structure dedup).
-                indices_by_structure: Dict[str, set] = {}
-                for r in records:
-                    residues_json = r["residues_json"]
-                    if not residues_json:
-                        continue
-                    bucket = indices_by_structure.setdefault(r["rcsb_id"], set())
-                    for res in json.loads(residues_json):
-                        mi = res.get("master_index")
-                        if mi is not None:
-                            bucket.add(mi)
-
-                # Drop structures that contributed no master-mapped residues.
-                indices_by_structure = {
-                    k: v for k, v in indices_by_structure.items() if v
-                }
-                structure_count = len(indices_by_structure)
+                structure_count, typed_count, residues = _aggregate_site(
+                    [(r["rcsb_id"], r["residues_json"]) for r in records], contact, kinds
+                )
                 if structure_count < MIN_PARTNER_STRUCTURES:
                     return None
-
-                master_index_counter: Counter = Counter()
-                for indices in indices_by_structure.values():
-                    for mi in indices:
-                        master_index_counter[mi] += 1
-
-                residues = [
-                    CanonicalBindingSiteResidue(
-                        master_index=mi,
-                        count=cnt,
-                        frequency=cnt / structure_count,
-                    )
-                    for mi, cnt in sorted(master_index_counter.items())
-                ]
 
                 return CanonicalPartnerSite(
                     map_family=map_family,
                     tubulin_family=tubulin_family,
                     structure_count=structure_count,
+                    typed_structure_count=typed_count,
+                    contact=contact,
                     residues=residues,
                 )
 

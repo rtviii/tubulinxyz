@@ -191,8 +191,7 @@ def get_variants_for_polymer(
         rcsb_id: e.parent_rcsb_id,
         entity_id: e.entity_id
     }} END) AS variants
-    CALL {{
-        WITH e
+    CALL (e) {{
         OPTIONAL MATCH (start:PhylogenyNode {{ncbi_tax_id: e.src_organism_ids[0]}})
                        <-[:descendant_of*0..]-(sp:PhylogenyNode {{rank: 'species'}})
         RETURN sp.ncbi_tax_id     AS species_tax_id,
@@ -649,6 +648,14 @@ class BindingContactFilterSpec(BaseModel):
 
     chemical_ids: List[str] = Field(..., description="Ligand chem comp ids (e.g. ['TA1', 'GTP', 'TXL'])")
     structure_ids: Optional[List[str]] = Field(None, description="Restrict to specific PDB ids")
+    contact: Literal['shell', 'interacting'] = Field(
+        'shell',
+        description=(
+            "shell: every residue within 5A of the ligand. interacting: only residues that "
+            "make a typed contact with it (hydrogen bond, hydrophobic, ionic, pi, halogen, "
+            "metal, water bridge, covalent)."
+        ),
+    )
     positions: Optional[List[int]] = Field(
         None,
         description=(
@@ -992,8 +999,11 @@ def resolve_binding_contact_track(spec: BindingContactFilterSpec) -> List[Dict[s
                 local_indices: Set[int] = set()
                 for res in residues:
                     mi = res.get("master_index") if isinstance(res, dict) else None
-                    if mi is not None:
-                        local_indices.add(int(mi))
+                    if mi is None:
+                        continue
+                    if spec.contact == 'interacting' and not res.get("interactions"):
+                        continue
+                    local_indices.add(int(mi))
                 if positions_filter is not None:
                     local_indices &= positions_filter
                 for mi in local_indices:
