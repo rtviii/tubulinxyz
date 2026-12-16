@@ -92,7 +92,8 @@ class StructureQueryBuilder:
             toLower(s.rcsb_id) CONTAINS $search OR
             toLower(s.citation_title) CONTAINS $search OR
             toLower(s.pdbx_keywords_text) CONTAINS $search OR
-            ANY(name IN s.src_organism_names WHERE toLower(name) CONTAINS $search)
+            ANY(name IN s.src_organism_names WHERE toLower(name) CONTAINS $search) OR
+            ANY(author IN coalesce(s.citation_rcsb_authors, []) WHERE toLower(author) CONTAINS $search)
         )""")
         self._params["search"] = search.lower()
 
