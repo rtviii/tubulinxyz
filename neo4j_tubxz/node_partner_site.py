@@ -13,6 +13,7 @@ from typing import Callable, List, Dict
 from neo4j import ManagedTransaction, Transaction
 
 from lib.types import PartnerContact, BindingSiteResidue
+from neo4j_tubxz.node_binding_site import contact_count
 
 
 def create_partner_site_relationships(
@@ -46,13 +47,15 @@ def create_partner_site_relationships(
 
             MERGE (mi)-[r:PARTNER_NEAR_POLYMER]->(pi)
             SET r.residues_json = $residues_json,
-                r.residue_count = $residue_count
+                r.residue_count = $residue_count,
+                r.contact_count = $contact_count
         """, {
             "rcsb_id": parent_rcsb_id,
             "map_auth_id": partner_contact.partner_auth_asym_id,
             "tub_auth_id": chain_id,
             "residues_json": residues_json,
             "residue_count": len(residues),
+            "contact_count": contact_count(residues),
         })
         count += 1
     return count

@@ -274,7 +274,9 @@ class PolypeptideEntityQueryBuilder:
     """Builds Cypher queries for filtering PolypeptideEntity nodes.
     
     All ligand filtering and display uses the instance-level NEAR_POLYMER
-    relationship, so results are polymer-specific (not structure-level).
+    relationship, so results are polymer-specific (not structure-level). A ligand
+    belongs to a polymer when the edge carries a typed contact (contact_count > 0);
+    the edge alone only says the two are within 5 A.
     """
 
     def __init__(self, filters: PolypeptideEntityFilters):
@@ -381,7 +383,7 @@ class PolypeptideEntityQueryBuilder:
                 }}
             """)
 
-        # --- Ligand filter: polymer-specific via NEAR_POLYMER ---
+        # --- Ligand filter: polymer-specific, a typed contact on NEAR_POLYMER ---
 
         if f.has_ligand_ids:
             for i, chem_id in enumerate(f.has_ligand_ids):
@@ -389,9 +391,9 @@ class PolypeptideEntityQueryBuilder:
                 self._where_clauses.append(f"""
                     EXISTS {{
                         MATCH (pi_f:PolypeptideInstance)-[:INSTANCE_OF]->(e)
-                        MATCH (ni_f:NonpolymerInstance)-[:NEAR_POLYMER]->(pi_f)
+                        MATCH (ni_f:NonpolymerInstance)-[r_f:NEAR_POLYMER]->(pi_f)
                         MATCH (ni_f)-[:INSTANCE_OF]->(:NonpolymerEntity)-[:DEFINED_BY_CHEMICAL]->(c_f:Chemical)
-                        WHERE c_f.chemical_id = ${param_name}
+                        WHERE c_f.chemical_id = ${param_name} AND r_f.contact_count > 0
                     }}
                 """)
                 self._params[param_name] = chem_id.upper()
@@ -441,7 +443,8 @@ WITH total_count, next_cursor, row.entity AS e, row.struct AS s
 OPTIONAL MATCH (e)-[:HAS_VARIANT]->(v:Variant)
 WITH total_count, next_cursor, e, s, count(v) AS variant_count
 OPTIONAL MATCH (pi_lig:PolypeptideInstance)-[:INSTANCE_OF]->(e)
-OPTIONAL MATCH (ni:NonpolymerInstance)-[:NEAR_POLYMER]->(pi_lig)
+OPTIONAL MATCH (ni:NonpolymerInstance)-[r_lig:NEAR_POLYMER]->(pi_lig)
+WHERE r_lig.contact_count > 0
 OPTIONAL MATCH (ni)-[:INSTANCE_OF]->(:NonpolymerEntity)-[:DEFINED_BY_CHEMICAL]->(c:Chemical)
 WITH total_count, next_cursor, e, variant_count, collect(DISTINCT c.chemical_id) AS ligand_ids
 RETURN

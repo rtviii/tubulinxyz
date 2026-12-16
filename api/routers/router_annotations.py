@@ -4,7 +4,7 @@ from typing import List, Dict, Any, Optional, Literal, Tuple, Union, Annotated, 
 from pydantic import BaseModel, Field
 from neo4j import Transaction
 
-from neo4j_tubxz.db_lib_reader import db_reader
+from neo4j_tubxz.db_lib_reader import db_reader, RARE_CONTACT_FLOOR
 
 router_annotations = APIRouter()
 
@@ -641,19 +641,22 @@ class ModificationFilterSpec(BaseModel):
 
 
 class BindingContactFilterSpec(BaseModel):
-    """Filter spec for ligand binding-contact tracks (chemical_ids only in v1)."""
+    """Filter spec for ligand binding-contact tracks (chemical_ids only in v1).
+
+    A position is on the track when a residue there makes a typed contact with one
+    of the compounds. Distance alone does not count."""
 
     kind: Literal['binding_contacts'] = 'binding_contacts'
     family: str
 
     chemical_ids: List[str] = Field(..., description="Ligand chem comp ids (e.g. ['TA1', 'GTP', 'TXL'])")
     structure_ids: Optional[List[str]] = Field(None, description="Restrict to specific PDB ids")
-    contact: Literal['shell', 'interacting'] = Field(
-        'shell',
+    contact_kinds: Optional[List[str]] = Field(
+        None,
         description=(
-            "shell: every residue within 5A of the ligand. interacting: only residues that "
-            "make a typed contact with it (hydrogen bond, hydrophobic, ionic, pi, halogen, "
-            "metal, water bridge, covalent)."
+            "Count only these kinds of contact (default: any): hydrogen_bond, "
+            "weak_hydrogen_bond, ionic, cation_pi, pi_stacking, halogen_bond, hydrophobic, "
+            "metal_coordination, water_bridge, covalent."
         ),
     )
     positions: Optional[List[int]] = Field(
@@ -661,6 +664,15 @@ class BindingContactFilterSpec(BaseModel):
         description=(
             "Restrict to an explicit set of master indices. Only contacts at these positions "
             "are returned (post-filter on parsed residues_json)."
+        ),
+    )
+    min_frequency: float = Field(
+        RARE_CONTACT_FLOOR,
+        ge=0, le=1,
+        description=(
+            "Drop positions in contact in less than this share of the entries the compounds "
+            "contact the family in. 0 keeps every position. Not applied when `positions` "
+            "is given."
         ),
     )
 
@@ -952,7 +964,8 @@ def resolve_binding_contact_track(spec: BindingContactFilterSpec) -> List[Dict[s
 
     Mirrors get_canonical_binding_site: NonpolymerInstance -[INSTANCE_OF]-> NonpolymerEntity
     -[DEFINED_BY_CHEMICAL]-> Chemical, then NonpolymerInstance -[NEAR_POLYMER]-> PolypeptideInstance.
-    Contact master indices are parsed from r.residues_json.
+    A position is returned when a residue there makes a typed contact (parsed from
+    r.residues_json); each matched record lists the kinds.
     """
     import json as _json
 
@@ -975,7 +988,7 @@ def resolve_binding_contact_track(spec: BindingContactFilterSpec) -> List[Dict[s
     WHERE c.chemical_id IN $chemical_ids
     MATCH (li)-[r:NEAR_POLYMER]->(pi:PolypeptideInstance)
           -[:INSTANCE_OF]->(pe:PolypeptideEntity)
-    WHERE pe.family = $family
+    WHERE pe.family = $family AND r.contact_count > 0
       {structure_clause}
     RETURN li.parent_rcsb_id AS rcsb_id,
            c.chemical_id AS chemical_id,
@@ -983,9 +996,12 @@ def resolve_binding_contact_track(spec: BindingContactFilterSpec) -> List[Dict[s
            r.residues_json AS residues_json
     """
 
+    wanted_kinds: Optional[Set[str]] = set(spec.contact_kinds) if spec.contact_kinds else None
+
     with db_reader.adapter.driver.session() as session:
         def run(tx: Transaction):
             by_pos: Dict[int, List[Dict[str, Any]]] = {}
+            entries: Set[str] = set()   # entries with any contact: the frequency denominator
             for row in tx.run(query, params):
                 residues_json = row["residues_json"]
                 if not residues_json:
@@ -994,27 +1010,40 @@ def resolve_binding_contact_track(spec: BindingContactFilterSpec) -> List[Dict[s
                     residues = _json.loads(residues_json)
                 except (ValueError, TypeError):
                     continue
-                # Dedup master indices within this (ligand, chain) — multiple
-                # contact atoms can hit the same residue.
-                local_indices: Set[int] = set()
+                # One record per (ligand copy, chain) and position; several atoms
+                # of a residue can be in contact.
+                kinds_here: Dict[int, Set[str]] = {}
                 for res in residues:
                     mi = res.get("master_index") if isinstance(res, dict) else None
-                    if mi is None:
+                    ixs = res.get("interactions") if isinstance(res, dict) else None
+                    if mi is None or not ixs:
                         continue
-                    if spec.contact == 'interacting' and not res.get("interactions"):
+                    if wanted_kinds is not None:
+                        ixs = [k for k in ixs if k in wanted_kinds]
+                    if ixs:
+                        kinds_here.setdefault(int(mi), set()).update(ixs)
+                if kinds_here:
+                    entries.add(row["rcsb_id"])
+                for mi, ks in kinds_here.items():
+                    if positions_filter is not None and mi not in positions_filter:
                         continue
-                    local_indices.add(int(mi))
-                if positions_filter is not None:
-                    local_indices &= positions_filter
-                for mi in local_indices:
                     by_pos.setdefault(mi, []).append({
                         "chemical_id": row["chemical_id"],
                         "rcsb_id": row["rcsb_id"],
                         "auth_asym_id": row["auth_asym_id"],
+                        "interactions": sorted(ks),
                     })
-            return by_pos
+            return by_pos, len(entries)
 
-        by_pos = session.execute_read(run)
+        by_pos, n_entries = session.execute_read(run)
+
+    # Rare positions: in contact in too small a share of the entries. Skipped for an
+    # explicit position list, where the caller asked about those positions.
+    if positions_filter is None and spec.min_frequency > 0 and n_entries > 0:
+        by_pos = {
+            p: recs for p, recs in by_pos.items()
+            if len({r["rcsb_id"] for r in recs}) / n_entries >= spec.min_frequency
+        }
 
     return [
         {"master_index": p, "match_count": len(recs), "matched_records": recs}

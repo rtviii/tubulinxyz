@@ -1,10 +1,11 @@
+import copy
 import json
 import os
 import typing
 import requests
 from typing import Any
 
-from lib.etl.constants import TUBETL_DATA
+from lib.etl.constants import TUBETL_DATA, MAX_CHAINS
 from lib.etl.libtax import PhylogenyNode, Taxid, get_ncbi
 from lib.types import TubulinStructure
 
@@ -394,6 +395,17 @@ TUBULIN_SEARCH_QUERY = {
                     "negation": False,
                 },
             },
+            # Chain limit, see MAX_CHAINS. Kept last: over_limit_rcsb_structs()
+            # flips this node's operator to list the entries the limit excludes.
+            {
+                "type": "terminal",
+                "service": "text",
+                "parameters": {
+                    "attribute": "rcsb_entry_info.deposited_polymer_entity_instance_count",
+                    "operator": "less",
+                    "value": MAX_CHAINS,
+                },
+            },
         ],
         "label": "nested-attribute",
     },
@@ -437,29 +449,18 @@ class GlobalOps:
         return list(rcsb_structs - set(db_entries))
 
     @staticmethod
-    def current_rcsb_structs() -> list[str]:
-        """
-        Return all tubulin structures in the RCSB based on the
-        project-defined search query.
-        """
+    def _rcsb_search(query_payload: dict) -> list[str]:
         rcsb_search_api = "https://search.rcsb.org/rcsbsearch/v2/query"
-
-        # TUBE-FIX: The error was here.
-        # We pass the dict directly, not json.loads(dict)
-        query_payload = TUBULIN_SEARCH_QUERY
-
         try:
             response = requests.post(rcsb_search_api, json=query_payload)
-            response.raise_for_status()  # Raise an error for bad status codes
-
+            response.raise_for_status()
+            # 204 No Content is how the search API says "no hits".
+            if response.status_code == 204:
+                return []
             resp_json = response.json()
-
             if "result_set" not in resp_json:
                 raise Exception(f"Unexpected API response: {resp_json}")
-
-            # TUBE-UPDATE: Parse the result_set format correctly
             return sorted(resp_json["result_set"])
-
         except requests.exceptions.RequestException as e:
             print(f"Failed to query RCSB Search API: {e}")
             raise e
@@ -468,6 +469,22 @@ class GlobalOps:
                 f"Failed to decode JSON response from RCSB Search API: {response.text}"
             )
             raise
+
+    @staticmethod
+    def current_rcsb_structs() -> list[str]:
+        """
+        Return all tubulin structures in the RCSB based on the
+        project-defined search query (entries under the chain limit only).
+        """
+        return GlobalOps._rcsb_search(TUBULIN_SEARCH_QUERY)
+
+    @staticmethod
+    def over_limit_rcsb_structs() -> list[str]:
+        """Tubulin entries the chain limit excludes: the same query with the
+        chain-count node reversed (MAX_CHAINS chains or more)."""
+        query = copy.deepcopy(TUBULIN_SEARCH_QUERY)
+        query["query"]["nodes"][-1]["parameters"]["operator"] = "greater_or_equal"
+        return GlobalOps._rcsb_search(query)
 
     @staticmethod
     def list_profiles() -> list[str]:

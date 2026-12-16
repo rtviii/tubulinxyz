@@ -13,6 +13,7 @@ id, a filter set, or a card, so there is nothing to repair afterwards:
   count_variants / _modifications     -> the card lands with that exact track painted
                                          (expert view already on that family: a chip instead)
   get_partner_binding_site            -> a card to a real structure containing the MAP
+  get_residue_contacts                -> a "browse" card listing exactly the entries in contact
   any position-returning lookup       -> hover highlights on the structure in view
 
 One card per family per turn: a "variants near the taxol site" turn yields ONE
@@ -427,6 +428,46 @@ def _catalogue_cards(
     return cards, queries
 
 
+_KIND_WORDS = {
+    "hydrogen_bond": "hydrogen bond", "weak_hydrogen_bond": "weak hydrogen bond", "ionic": "ionic",
+    "cation_pi": "cation-pi", "pi_stacking": "pi stacking", "halogen_bond": "halogen bond",
+    "hydrophobic": "hydrophobic", "metal_coordination": "metal coordination",
+    "water_bridge": "water bridge", "covalent": "covalent",
+}
+
+
+def kind_words(kind: str) -> str:
+    return _KIND_WORDS.get(kind, kind.replace("_", " "))
+
+
+def _residue_contact_cards(
+    lookups: List[Tuple[int, Dict[str, Any]]], n_queries: int
+) -> Tuple[List[Tuple[int, ActionCard]], List[QuerySpec]]:
+    """A browse card per get_residue_contacts lookup that found entries: the
+    catalogue opened on exactly those entries."""
+    cards: List[Tuple[int, ActionCard]] = []
+    queries: List[QuerySpec] = []
+    seen: Set[Tuple[str, ...]] = set()
+    for idx, res in lookups:
+        ids = [str(i).upper() for i in res.get("_entry_ids") or []]
+        if not ids or tuple(ids) in seen:
+            continue
+        seen.add(tuple(ids))
+        qid = f"q{n_queries + len(queries) + 1}"
+        queries.append(QuerySpec(id=qid, target="structures", filters_structures=StructureFilters(rcsb_ids=ids)))
+        who = res.get("chemical_id") or "ligands"
+        kinds = ", ".join(kind_words(k) for k in res.get("kinds") or [])
+        cards.append((idx, ActionCard(
+            action="open_catalogue", query_ref=qid,
+            label=f"Browse {len(ids)} structure{'s' if len(ids) != 1 else ''}",
+            description=(f"{who} in contact with {family_label(res.get('family'))} position {res.get('master_index')}"
+                         + (f" · {kinds}" if kinds else ""))[:160],
+        )))
+        if len(cards) == _MAX_CATALOGUE_CARDS:
+            break
+    return cards, queries
+
+
 def derive_cards(
     tool_results: List[Dict[str, Any]],
     organism_names: Optional[Dict[int, str]] = None,
@@ -440,6 +481,7 @@ def derive_cards(
     first: Dict[Optional[str], int] = {}          # family -> index of its first lookup
     partners: List[Tuple[int, str]] = []
     finds: List[Tuple[int, Dict[str, Any], int]] = []
+    residue_lookups: List[Tuple[int, Dict[str, Any]]] = []
 
     def turn(fam: Optional[str], idx: int) -> _FamilyTurn:
         first.setdefault(fam or None, idx)
@@ -469,6 +511,8 @@ def derive_cards(
         elif tool == "find_structures":
             if res.get("total_count"):
                 finds.append((idx, args, int(res["total_count"])))
+        elif tool == "get_residue_contacts":
+            residue_lookups.append((idx, res))
 
     ranked: List[Tuple[int, ActionCard]] = []
     for fam, ft in fams.items():
@@ -487,6 +531,9 @@ def derive_cards(
                 ranked.append((idx, card))
     browse, queries = _catalogue_cards(finds, organism_names)
     ranked += browse
+    in_contact, contact_queries = _residue_contact_cards(residue_lookups, len(queries))
+    ranked += in_contact
+    queries += contact_queries
 
     cards = [c for _i, c in sorted(ranked, key=lambda ic: ic[0])][:MAX_DERIVED_CARDS]
     used = {c.query_ref for c in cards if c.query_ref}
@@ -504,6 +551,7 @@ _POSITION_TOOLS = {
     "get_binding_site": "binding",
     "get_partner_binding_site": "interface",
     "get_binding_contacts": "binding",
+    "get_residue_contacts": "binding",
     "count_modifications": "modification",
     "count_variants": "variant",
 }

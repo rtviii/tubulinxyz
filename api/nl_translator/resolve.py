@@ -18,6 +18,9 @@ Granularity note (important): organism is resolved at the ENTITY level
 (`PolypeptideEntity.src_organism_ids`), NOT the parent structure's organism
 union. A microtubule structure can mix organisms (pig tubulin + human MAP), so
 a structure-level filter would mislabel. We filter the entity's own organism.
+A species id also matches its strains (Toxoplasma gondii 5811 finds an entity
+recorded as T. gondii ME49, 508771), through the taxonomy's descendant_of edges
+(which point from the parent taxon to the child).
 
 Representative selection: best (lowest) resolution wins. Positive results are
 cached in-memory for 5 min — landing-page queries cluster on a few
@@ -41,17 +44,21 @@ _TTL_SECONDS = 300.0
 
 # Entity-level resolution. Ranked by resolution ascending (best first). The
 # ligand clause mirrors PolypeptideEntityQueryBuilder's NEAR_POLYMER traversal
-# so "structure with ligand X near this family" stays instance-accurate.
+# (a typed contact on the edge), so "structure with ligand X bound to this family"
+# stays instance-accurate.
 _RESOLVE_CYPHER = """
 MATCH (s:Structure)-[:DEFINES_ENTITY]->(e:PolypeptideEntity)
 WHERE ($family IS NULL OR e.family = $family)
-  AND ($tax IS NULL OR $tax IN e.src_organism_ids)
+  AND ($tax IS NULL OR $tax IN e.src_organism_ids OR EXISTS {
+        MATCH (:PhylogenyNode {ncbi_tax_id: $tax})-[:descendant_of*1..]->(t:PhylogenyNode)
+        WHERE t.ncbi_tax_id IN e.src_organism_ids
+      })
   AND size(coalesce(e.pdbx_strand_ids, [])) > 0
   AND ($lig IS NULL OR EXISTS {
         MATCH (pi:PolypeptideInstance)-[:INSTANCE_OF]->(e)
-        MATCH (ni:NonpolymerInstance)-[:NEAR_POLYMER]->(pi)
+        MATCH (ni:NonpolymerInstance)-[r:NEAR_POLYMER]->(pi)
         MATCH (ni)-[:INSTANCE_OF]->(:NonpolymerEntity)-[:DEFINED_BY_CHEMICAL]->(c:Chemical)
-        WHERE c.chemical_id = $lig
+        WHERE c.chemical_id = $lig AND r.contact_count > 0
       })
 RETURN e.parent_rcsb_id AS rcsb, e.pdbx_strand_ids AS chains
 ORDER BY coalesce(s.resolution, 9999.0) ASC
@@ -123,9 +130,11 @@ def resolve_representative(
 _CONTACTING_CHAIN_CYPHER = """
 MATCH (pi:PolypeptideInstance {parent_rcsb_id: $rcsb})-[:INSTANCE_OF]->(e:PolypeptideEntity)
 WHERE ($family IS NULL OR e.family = $family)
-MATCH (ni:NonpolymerInstance)-[:NEAR_POLYMER]->(pi)
+MATCH (ni:NonpolymerInstance)-[r:NEAR_POLYMER]->(pi)
+WHERE r.contact_count > 0
 MATCH (ni)-[:INSTANCE_OF]->(:NonpolymerEntity)-[:DEFINED_BY_CHEMICAL]->(c:Chemical {chemical_id: $lig})
 RETURN pi.auth_asym_id AS chain
+ORDER BY r.contact_count DESC
 LIMIT 1
 """
 

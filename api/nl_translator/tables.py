@@ -11,8 +11,10 @@ from ONE kind of lookup:
   variants       count_variants          -> the matching variant records
   modifications  count_modifications     -> a per-type breakdown, or the records when few
   structures     find_structures         -> the sample of matching structures
-  interface      get_partner_binding_site-> the interface as contiguous segments
-  binding_site   get_binding_site/_contacts -> the pocket as contiguous segments
+  interface      get_partner_binding_site-> the footprint, a row per position with its entry count
+  binding_site   get_binding_site        -> the site, a row per position with its entry count
+                 get_binding_contacts    -> the pocket as contiguous segments
+  residue_contacts get_residue_contacts  -> the entries in contact, or the compounds
   chains         get_structure_chains    -> chain / family / isotype / ligands
 
 Running the same lookup for two organisms or families yields a side-by-side
@@ -32,16 +34,16 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Tuple
 
-from api.nl_translator.derive import _filter_summary, _ok, binding_chem, family_label
+from api.nl_translator.derive import _filter_summary, _ok, binding_chem, family_label, kind_words
 from api.nl_translator.grounding import ground_master_positions
 from api.nl_translator.regions import assign_region
 from api.nl_translator.resolve import pretty_organism
 
 # The vocabulary of RespondArgs.table (plus "auto" and "none").
-TABLE_KINDS = ("variants", "modifications", "structures", "interface", "binding_site", "chains")
+TABLE_KINDS = ("variants", "modifications", "structures", "interface", "binding_site", "residue_contacts", "chains")
 # Auto-pick: annotations first, then these in the order the model first looked
 # them up (as for cards: what it asked for first is what the question was about).
-_BY_FIRST_LOOKUP = ("structures", "interface", "binding_site")
+_BY_FIRST_LOOKUP = ("structures", "interface", "binding_site", "residue_contacts")
 
 _MAX_ROWS = 12
 _MAX_CELL = 90
@@ -60,6 +62,7 @@ _KIND_OF_TOOL = {
     "get_partner_binding_site": "interface",
     "get_binding_site": "binding_site",
     "get_binding_contacts": "binding_site",
+    "get_residue_contacts": "residue_contacts",
     "get_structure_chains": "chains",
 }
 
@@ -299,6 +302,25 @@ def _site_table(
     if rcsb and fam:
         chain = prefer if chains.get(prefer or "") == fam else next((a for a, f in chains.items() if f == fam), None)
     auth = ground_master_positions(rcsb.upper(), chain, fam, positions) if (rcsb and chain) else {}
+    on_col = f"Residue in {rcsb.upper()} chain {chain}" if (rcsb and chain) else "Residue"
+
+    # A consensus site: a row per position, commonest first, with the number of
+    # entries it is in contact in and the kinds of contact it makes.
+    res0 = next(res for _t, _a, res in lookups if res.get("positions"))
+    entries_at: Dict[Any, int] = res0.get("_position_entries") or {}
+    if entries_at:
+        kinds_at: Dict[Any, Dict[str, int]] = res0.get("_position_kinds") or {}
+        total = res0.get("entries")
+        ranked = sorted(positions, key=lambda p: (-entries_at.get(p, 0), p))
+        rows = [[
+            p,
+            auth.get(p) if auth.get(p) not in (None, p) else "",
+            entries_at.get(p, 0),
+            ", ".join(f"{kind_words(k)} {n}" for k, n in sorted((kinds_at.get(p) or {}).items(), key=lambda kv: -kv[1])),
+            assign_region(fam, p) or "",
+        ] for p in ranked]
+        return _table(["Master position", on_col, f"Entries in contact (of {total})", "Kinds of contact (entries)", "Region"], rows)
+
     rows = []
     for seg in _segments(positions):
         here = sorted(a for a in (auth.get(p) for p in seg) if a is not None)
@@ -313,7 +335,23 @@ def _site_table(
         for r in rows:  # this structure is numbered like the master alignment: nothing to add
             r[2] = ""
     on_col = f"Residues in {rcsb.upper()} chain {chain}" if (rcsb and chain) else "Residues"
-    return _table(["Master positions", "Contacts", on_col, "Region"], rows)
+    return _table(["Master positions", "Positions", on_col, "Region"], rows)
+
+
+def _residue_contacts_table(res: Dict[str, Any]) -> Optional[Table]:
+    """One compound at one position: the entries in contact, with the residue as
+    each entry numbers it. No compound named: the compounds that contact it."""
+    if res.get("_entries"):
+        return _table(["Entry", "Chain", "Residue", "Kinds of contact"], [
+            [e["rcsb_id"], e["auth_asym_id"], f"{e['comp_id']} {e['auth_seq_id']}",
+             ", ".join(kind_words(k) for k in e["interactions"])]
+            for e in res["_entries"]
+        ])
+    return _table(["Compound", "Name", "Entries in contact", "Entries with the compound", "Kinds of contact (entries)"], [
+        [c["chemical_id"], c.get("chemical_name") or "", c["entries_in_contact"], c["entries_with_compound"],
+         ", ".join(f"{kind_words(k)} {n}" for k, n in c["contacts"].items())]
+        for c in res.get("compounds") or []
+    ])
 
 
 # ---------------------------------------------------------------------------
@@ -387,6 +425,8 @@ def derive_table(
             return _structures_table([(a, r) for _t, a, r in entries], organism_names)
         if kind in ("interface", "binding_site"):
             return _site_table(entries, site_view)
+        if kind == "residue_contacts":
+            return _residue_contacts_table(entries[-1][2])
         return _chains_table(entries[-1][2], organism_names)
 
     table = None

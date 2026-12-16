@@ -609,6 +609,97 @@ def delete_one(
         raise typer.Exit(code=1)
 
 
+@app.command(name="backfill-contact-counts")
+def backfill_contact_counts():
+    """
+    Set `contact_count` on the ligand and partner edges that lack it (edges written
+    before the property existed): the number of residues on the edge that make a
+    typed contact, read from the edge's own residues_json. Every "is it bound"
+    query filters on this property, so until it is set an edge reads as not bound.
+    Only edges without the property are touched; a no-op afterwards.
+    """
+    import json
+
+    adapter = get_db_adapter()
+    total = 0
+    with adapter.driver.session() as session:
+        for label in ("NEAR_POLYMER", "PARTNER_NEAR_POLYMER"):
+            while True:
+                rows = session.run(
+                    f"MATCH ()-[r:{label}]->() WHERE r.contact_count IS NULL "
+                    "RETURN elementId(r) AS id, r.residues_json AS j LIMIT 2000"
+                ).data()
+                if not rows:
+                    break
+                updates = [
+                    {"id": row["id"],
+                     "n": sum(1 for res in json.loads(row["j"] or "[]") if res.get("interactions"))}
+                    for row in rows
+                ]
+                session.run(
+                    f"UNWIND $rows AS row MATCH ()-[r:{label}]->() WHERE elementId(r) = row.id "
+                    "SET r.contact_count = row.n",
+                    rows=updates,
+                ).consume()
+                total += len(updates)
+    adapter.close()
+    console.print(f"contact_count set on {total} edges.")
+
+
+@app.command(name="prune-over-limit")
+def prune_over_limit(
+    yes: Annotated[bool, typer.Option("--yes", "-y", help="Delete without asking.")] = False,
+    dry_run: Annotated[bool, typer.Option("--dry-run", help="List what would be removed and stop.")] = False,
+):
+    """
+    Remove the tubulin entries that are at or above the chain limit (MAX_CHAINS):
+    their Structure in Neo4j and their folder in TUBETL_DATA (profile, mmCIF and
+    everything else in it, including folders that hold only a half-collected mmCIF).
+    Entries below the limit are not touched. A no-op once nothing is left.
+    """
+    import shutil
+    from lib.etl.constants import MAX_CHAINS, TUBETL_DATA
+
+    try:
+        over = GlobalOps.over_limit_rcsb_structs()
+    except Exception as e:
+        console.print(f"[bold red]Could not list entries over the chain limit:[/bold red] {e}")
+        raise typer.Exit(code=1)
+
+    adapter = get_db_adapter()
+    in_db = [r for r in over if adapter.check_structure_exists(r)]
+    data_root = os.path.realpath(TUBETL_DATA)
+    on_disk = [r for r in over if len(r) == 4 and os.path.isdir(os.path.join(data_root, r))]
+
+    console.print(
+        f"{len(over)} tubulin entries have {MAX_CHAINS} or more chains; "
+        f"{len(in_db)} are in the database, {len(on_disk)} have a folder in {data_root}."
+    )
+    if not in_db and not on_disk:
+        adapter.close()
+        console.print("[bold green]Nothing to prune.[/bold green]")
+        return
+    if in_db:
+        console.print(f"In database: {', '.join(in_db)}")
+    if on_disk:
+        console.print(f"On disk: {', '.join(on_disk)}")
+    if dry_run:
+        adapter.close()
+        return
+    if not yes and not typer.confirm("Delete these from the database and from disk?"):
+        adapter.close()
+        raise typer.Abort()
+
+    for rcsb_id in in_db:
+        adapter.delete_structure(rcsb_id)
+    adapter.close()
+    for rcsb_id in on_disk:
+        shutil.rmtree(os.path.join(data_root, rcsb_id))
+        console.print(f"Removed folder {rcsb_id}")
+
+    console.print(f"[bold]Pruned:[/bold] {len(in_db)} from the database, {len(on_disk)} folders.")
+
+
 @app.command(name="db-status")
 def db_status():
     """

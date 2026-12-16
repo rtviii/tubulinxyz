@@ -497,7 +497,6 @@ class StyleResidues(BaseModel):
     representation: ChainReprName = "ball_and_stick"
     color: Optional[str] = None
     color_by: Optional[str] = None  # set when the targets carry their own colours ("count")
-    contact: Optional[str] = None   # "interacting" when a site_of set holds only the typed contacts
     label: Optional[str] = None
     note: Optional[str] = None
 

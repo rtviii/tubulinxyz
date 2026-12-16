@@ -1,12 +1,13 @@
 # api/routers/router_ligands.py
 from fastapi import APIRouter, Query, HTTPException
-from typing import Optional, List, Literal
+from typing import Optional, List
 from neo4j_tubxz.db_lib_reader import db_reader, CONTACT_KINDS
 from neo4j_tubxz.models import (
     LigandFilters,
     LigandListResponse,
     PolymerNeighborhoodsResponse,
     CanonicalBindingSite,
+    PositionContacts,
 )
 
 router_ligands = APIRouter()
@@ -50,6 +51,17 @@ def ligand_options(
     return db_reader.list_ligands(filters)
 
 
+def _check_kinds(kinds: Optional[List[str]]) -> None:
+    if kinds and (bad := sorted(set(kinds) - set(CONTACT_KINDS))):
+        raise HTTPException(400, f"Unknown contact kind(s): {', '.join(bad)}. Known: {', '.join(CONTACT_KINDS)}.")
+
+
+_KINDS_QUERY = Query(
+    None,
+    description=f"Count only these kinds of contact (default: any). One or more of: {', '.join(CONTACT_KINDS)}.",
+)
+
+
 @router_ligands.get(
     "/canonical-site/{chemical_id}/{family}",
     response_model=CanonicalBindingSite,
@@ -58,43 +70,46 @@ def ligand_options(
 def get_canonical_binding_site(
     chemical_id: str,
     family: str,
-    contact: Literal["shell", "interacting"] = Query(
-        "shell",
-        description="shell: positions within 5A of the ligand. interacting: only positions "
-        "that make a typed contact with it.",
-    ),
-    kinds: Optional[List[str]] = Query(
-        None,
-        description="With contact=interacting, the kinds of contact that count "
-        f"(default: any). One or more of: {', '.join(CONTACT_KINDS)}.",
-    ),
+    kinds: Optional[List[str]] = _KINDS_QUERY,
 ):
     """
-    Aggregate binding site for a ligand across all structures of a given family.
+    Consensus binding site of a ligand on a family.
 
-    Returns per-master-alignment-position frequencies: how often each residue position
-    appears in the binding site across all structures in the database where this ligand
-    contacts a polymer of the specified family.
-
-    Useful for painting a "canonical" binding site heatmap onto any structure,
-    even if that particular structure doesn't have the ligand bound.
-
-    Each position also lists the kinds of contact it makes and in how many
-    structures (`interactions`). With contact=interacting, `structure_count` is the
-    number of structures that carry typed contacts, and positions that are near the
-    ligand but make no contact are left out.
+    For each master-alignment position: the number of entries in which the ligand
+    makes a typed contact with it (`count`), that number over the entries in which
+    the ligand contacts the family at all (`frequency`, `structure_count`), and the
+    kinds of contact with their entry counts (`interactions`). A position that is
+    merely near the ligand is not part of the site.
     """
-    if kinds and (bad := sorted(set(kinds) - set(CONTACT_KINDS))):
-        raise HTTPException(400, f"Unknown contact kind(s): {', '.join(bad)}. Known: {', '.join(CONTACT_KINDS)}.")
-    result = db_reader.get_canonical_binding_site(chemical_id, family, contact=contact, kinds=kinds)
+    _check_kinds(kinds)
+    result = db_reader.get_canonical_binding_site(chemical_id, family, kinds=kinds)
     if result is None:
         raise HTTPException(
             404,
-            f"No binding data for {chemical_id.upper()} in {family}. "
-            f"Either the ligand doesn't exist or it has never been observed "
-            f"near a {family} polymer in any structure.",
+            f"No contacts recorded between {chemical_id.upper()} and {family}.",
         )
     return result
+
+
+@router_ligands.get(
+    "/contacts/{family}/{master_index}",
+    response_model=PositionContacts,
+    operation_id="get_position_contacts",
+)
+def get_position_contacts(
+    family: str,
+    master_index: int,
+    chemical_id: Optional[str] = Query(None, description="Only this compound; returned even when it never contacts the position."),
+    kinds: Optional[List[str]] = _KINDS_QUERY,
+):
+    """
+    The ligands that make a typed contact with one master position of a family:
+    per compound, the entries in which it contacts the position out of the entries
+    in which it contacts the family, the kinds of contact with counts, and the
+    entries themselves with the residue as each one numbers it.
+    """
+    _check_kinds(kinds)
+    return db_reader.get_position_contacts(family, master_index, chemical_id=chemical_id, kinds=kinds)
 
 
 @router_ligands.get(
@@ -104,9 +119,8 @@ def get_canonical_binding_site(
 )
 def get_ligand_neighborhoods(rcsb_id: str, auth_asym_id: str):
     """
-    Get all ligand neighborhoods for a specific polymer chain.
-    Returns ligands that are spatially near the polymer chain along with
-    the residues that form the binding interface.
+    The ligands bound to a polymer chain (at least one typed contact with it), each
+    with the residues of the chain it contacts and the kinds of contact.
     """
     result = db_reader.get_ligand_neighborhoods_for_polymer(rcsb_id, auth_asym_id)
     if result.total_ligands == 0:

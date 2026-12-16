@@ -217,7 +217,8 @@ def _check_binding_triples(triples: Set[str]) -> Set[str]:
     cypher = """
     UNWIND $rows AS r
     MATCH (pi:PolypeptideInstance {parent_rcsb_id: r.rcsb, auth_asym_id: r.chain})
-    MATCH (ni:NonpolymerInstance)-[:NEAR_POLYMER]->(pi)
+    MATCH (ni:NonpolymerInstance)-[e:NEAR_POLYMER]->(pi)
+    WHERE e.contact_count > 0
     MATCH (ni)-[:INSTANCE_OF]->(:NonpolymerEntity)-[:DEFINED_BY_CHEMICAL]->(c:Chemical {chemical_id: r.chem})
     RETURN DISTINCT r.rcsb + ':' + r.chain + ':' + r.chem AS key
     """

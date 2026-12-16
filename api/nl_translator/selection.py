@@ -2,7 +2,7 @@
 Residue sets for the StyleResidues and IsolateResidues viewer verbs.
 
 The model says WHAT to draw in words the data understands: the positions of a
-lookup it made (`result`), the residues that contact a ligand (`site_of`), a
+lookup it made (`result`), the residues that make a typed contact with a ligand (`site_of`), a
 range in the structure's own numbering (`start`/`end`), residue types
 (`residue_names`). This module turns the positional parts into explicit
 (chain, author residue number) sets for the loaded structure, intersecting them
@@ -142,16 +142,16 @@ def residue_types(rcsb_id: str) -> Dict[str, Dict[int, str]]:
     return _json_file(path, _types_by_chain) or {}
 
 
-def site_here(rcsb_id: str, chem: str, interacting: bool = False) -> Dict[str, Set[int]]:
-    """{chain -> author residue numbers} that contact `chem` in this structure,
-    every bound copy of it together. Empty when it is not bound (or no profile).
-    With `interacting`, only the residues that make a typed contact with it."""
+def site_here(rcsb_id: str, chem: str) -> Dict[str, Set[int]]:
+    """{chain -> author residue numbers} that make a typed contact with `chem` in
+    this structure, every bound copy of it together. Empty when it is not bound
+    (or no profile). Residues that are only near it are not part of the site."""
     out: Dict[str, Set[int]] = {}
     for site in (_profile(rcsb_id) or {}).get("ligand_binding_sites") or []:
         if str(site.get("ligand_comp_id") or "").upper() != chem:
             continue
         for r in site.get("residues") or []:
-            if interacting and not r.get("interactions"):
+            if not r.get("interactions"):
                 continue
             cid, num = r.get("auth_asym_id"), r.get("auth_seq_id")
             if cid and isinstance(num, int):
@@ -159,14 +159,11 @@ def site_here(rcsb_id: str, chem: str, interacting: bool = False) -> Dict[str, S
     return out
 
 
-def site_is_typed(rcsb_id: str, chem: str) -> bool:
-    """Whether this structure's site for `chem` carries typed contacts (entries
-    extracted before they existed know only "within 5 A")."""
+def ligand_present(rcsb_id: str, chem: str) -> bool:
+    """Whether the entry holds a copy of `chem` at all (in contact or not)."""
     return any(
-        "interactions" in r
+        str(site.get("ligand_comp_id") or "").upper() == chem
         for site in (_profile(rcsb_id) or {}).get("ligand_binding_sites") or []
-        if str(site.get("ligand_comp_id") or "").upper() == chem
-        for r in site.get("residues") or []
     )
 
 
@@ -175,7 +172,7 @@ def _full_positions(res: Dict[str, Any]) -> List[int]:
 
 
 def site_elsewhere(
-    rcsb_id: str, chem: str, chain_fams: Dict[str, Optional[str]], interacting: bool = False
+    rcsb_id: str, chem: str, chain_fams: Dict[str, Optional[str]]
 ) -> Tuple[Dict[str, Set[int]], Optional[str]]:
     """Where `chem` would bind on the loaded chains: the contacts of ONE structure
     that has it bound, mapped onto each loaded chain of the same family.
@@ -193,8 +190,7 @@ def site_elsewhere(
     out: Dict[str, Set[int]] = {}
     for fam in fams:
         res = run_retrieval_tool(
-            "get_binding_contacts", {"family": fam, "chemical_ids": [chem], "structure_ids": [source],
-                                     "contact": "interacting" if interacting else "shell"})
+            "get_binding_contacts", {"family": fam, "chemical_ids": [chem], "structure_ids": [source]})
         positions = _full_positions(res) if isinstance(res, dict) else []
         if not positions:
             continue
@@ -321,7 +317,6 @@ def resolve_style_residues(
         new = {c: s for c, s in new.items() if c in cand}
         sets = new if sets is None else {c: sets[c] & s for c, s in new.items() if c in sets}
 
-    contact_mode: Optional[str] = None   # "interacting" when the set is a site's typed contacts
     chem = str(a.get("site_of") or "").strip().upper()
     if (a.get("result") or chem) and _profile(rcsb_id) is None:
         # Looked-up positions and ligand sites are mapped onto a chain through the
@@ -334,24 +329,18 @@ def resolve_style_residues(
         parts.append(noun)
 
     if chem:
-        interacting = str(a.get("contact") or "").strip().lower() == "interacting"
-        shell = site_here(rcsb_id, chem)
-        if shell:
-            if interacting and not site_is_typed(rcsb_id, chem):
-                interacting = False
-                note = f"the kinds of contact are not indexed for {rcsb_id.upper()} yet: these are all residues within 5 A of {chem}"
-            here = site_here(rcsb_id, chem, interacting) if interacting else shell
-            if not here:
-                raise ValueError(f"no residue makes a typed contact with {chem} in {rcsb_id}; {sum(len(s) for s in shell.values())} are within 5 A of it")
+        here = site_here(rcsb_id, chem)
+        if here:
             narrow(here)
+        elif ligand_present(rcsb_id, chem):
+            raise ValueError(f"{chem} is in {rcsb_id} but no residue makes a typed contact with it there")
         else:
-            elsewhere, source = site_elsewhere(rcsb_id, chem, cand, interacting)
+            elsewhere, source = site_elsewhere(rcsb_id, chem, cand)
             if not elsewhere:
                 raise ValueError(f"{chem} is not bound in {rcsb_id} and no binding site for it could be mapped onto these chains")
             narrow(elsewhere)
             note = f"{chem} is not bound in {rcsb_id}: this is where it would sit, taken from PDB {source}"
-        parts.append(f"residues in contact with {chem}" if interacting else f"{chem} site")
-        contact_mode = "interacting" if interacting else None
+        parts.append(f"{chem} site")
 
     start, end = a.get("start"), a.get("end", a.get("start"))
     if start is not None:
@@ -441,7 +430,6 @@ def resolve_style_residues(
         "representation": a.get("representation") or "ball_and_stick",
         "color": a.get("color"),
         "color_by": "count" if shade_of else None,
-        "contact": contact_mode,
         "label": label,
         "note": note,
     }

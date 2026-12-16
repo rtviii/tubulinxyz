@@ -342,26 +342,50 @@ class PolymerNeighborhoodsResponse(BaseModel):
 
 
 class CanonicalBindingSiteResidue(BaseModel):
-    """Single master-alignment position with its frequency across structures."""
+    """One master-alignment position of a consensus site."""
     master_index: int
-    count: int           # how many structures had this position in the binding site
+    count: int           # entries in which the position makes a typed contact
     frequency: float     # count / structure_count
-    # kind of typed contact -> number of structures in which the position makes it
-    # (hydrogen_bond, hydrophobic, water_bridge, covalent, ...). Empty when no
-    # structure carries typed contacts for the position.
+    # kind of contact -> number of entries in which the position makes it
+    # (hydrogen_bond, hydrophobic, water_bridge, covalent, ...).
     interactions: Dict[str, int] = {}
 
 class CanonicalBindingSite(BaseModel):
-    """Aggregated binding site for a ligand across all structures of a given family."""
+    """Consensus binding site of a ligand on a family: the positions it makes a
+    typed contact with, counted over the entries in which it contacts the family."""
     chemical_id: str
     chemical_name: Optional[str] = None
     family: str
+    # Entries in which the ligand makes at least one typed contact with the family.
     structure_count: int
-    # "shell": positions within 5A. "interacting": positions making a typed contact;
-    # structure_count is then the number of structures that carry typed contacts.
-    contact: str = "shell"
-    typed_structure_count: int = 0
     residues: List[CanonicalBindingSiteResidue]
+
+
+class PositionContactEntry(BaseModel):
+    """One entry in which a compound contacts a given master position: the residue
+    as that entry names it, and the kinds of contact it makes there."""
+    rcsb_id: str
+    auth_asym_id: str
+    auth_seq_id: int
+    comp_id: str
+    interactions: List[str]
+
+
+class CompoundPositionContacts(BaseModel):
+    chemical_id: str
+    chemical_name: Optional[str] = None
+    structure_count: int   # entries in which the compound contacts the family at all
+    contact_count: int     # entries in which it contacts this position
+    frequency: float       # contact_count / structure_count
+    interactions: Dict[str, int] = {}   # kind -> entries
+    entries: List[PositionContactEntry] = []
+
+
+class PositionContacts(BaseModel):
+    """The ligands that make a typed contact with one master position of a family."""
+    family: str
+    master_index: int
+    compounds: List[CompoundPositionContacts]
 
 
 class CanonicalPartnerSite(BaseModel):
@@ -374,6 +398,4 @@ class CanonicalPartnerSite(BaseModel):
     map_family: str
     tubulin_family: str
     structure_count: int
-    contact: str = "shell"
-    typed_structure_count: int = 0
     residues: List[CanonicalBindingSiteResidue]

@@ -20,6 +20,10 @@ the model is non-deterministic. What it asserts:
                     non-empty resolved `field` (e.g. StyleResidues coloured by a value)
   - answer_has      substrings the answer must carry (case-insensitive); only for
                     text the backend writes, never the model's wording
+  - answer_lacks    substrings the answer must NOT carry (case-insensitive)
+  - cites           [tool, field] pairs: the number the lookup returned in `field`
+                    (the tool is re-run with the traced arguments) is written in the
+                    answer. Proof that a count in the answer is the looked-up one.
   - cards_action    at least one routing card with the given action
   - query_has       a catalogue query carries ALL the named structure-filter keys
 
@@ -311,11 +315,11 @@ CASES: List[Dict[str, Any]] = [
          soft=dict(empty_answer=True)),
 
     # StyleResidues: residue sets drawn in 3D on the loaded structure (1JFF:
-    # taxol on chain B, no colchicine). The taxol site of 1JFF has three
-    # arginines and no lysine, so the lysine sentence must come back as an
-    # honest "there is none", not as a drawing.
-    dict(id="style_site_arginines", page="structure", view_mode="structure",
-         query="Colour the arginines of the taxol pocket red and show them as sticks",
+    # taxol on chain B, no colchicine). Taxol makes typed contacts with ten
+    # residues of 1JFF, two of them leucines and none a lysine, so the lysine
+    # sentence must come back as an honest "there is none", not as a drawing.
+    dict(id="style_site_leucines", page="structure", view_mode="structure",
+         query="Colour the leucines of the taxol pocket red and show them as sticks",
          expect=dict(kind="respond", action_types=["StyleResidues"],
                      no_action_types=["SetChainColor", "SetChainRepresentation"]),
          soft=dict(empty_answer=True)),
@@ -343,7 +347,7 @@ CASES: List[Dict[str, Any]] = [
          soft=dict()),
 
     dict(id="style_nested_sentence", page="structure", view_mode="structure",
-         query="Isolate the taxol binding site, colour all arginines red and show them as ball and stick, "
+         query="Isolate the taxol binding site, colour all leucines red and show them as ball and stick, "
                "and leave the rest of the chain as a cartoon",
          expect=dict(kind="respond", action_types=["IsolateResidues", "StyleResidues"],
                      no_action_types=["SetChainColor", "IsolateChain"]),
@@ -356,17 +360,67 @@ CASES: List[Dict[str, Any]] = [
          expect=dict(kind="respond", action_types=["IsolateResidues"], no_action_types=["IsolateChain"]),
          soft=dict(empty_answer=True)),
 
-    # Typed contacts: "bonded to / in contact with" a ligand asks for the residues
-    # that make a contact with it, not the whole 5 A shell.
+    # A ligand's site is the residues that make a typed contact with it, however
+    # the user words it ("bonded to", "around", "the pocket").
     dict(id="style_isolate_contacts", page="structure", view_mode="structure",
          query="Hide everything except the residues which are bonded to taxol",
-         expect=dict(kind="respond", action_types=["IsolateResidues"], no_action_types=["IsolateChain"],
-                     action_field=[("IsolateResidues", "contact")]),
+         expect=dict(kind="respond", action_types=["IsolateResidues"], no_action_types=["IsolateChain"]),
          soft=dict(empty_answer=True)),
 
-    dict(id="style_site_stays_shell", page="structure", view_mode="structure",
+    dict(id="style_residues_around_ligand", page="structure", view_mode="structure",
          query="Show the residues around taxol as sticks",
-         expect=dict(kind="respond", action_types=["StyleResidues"]),
+         # Either drawing is the typed-contact set: styled residues, or the opened binding site.
+         expect=dict(kind="respond", action_types=[["StyleResidues", "FocusBindingSite"]]),
+         soft=dict()),
+
+    # Bond-first binding. A question about one residue is answered from the
+    # typed-contact lookup and with its counts, never from a site's membership.
+    dict(id="residue_taxol_gln279", page="catalogue",
+         query="Does taxol bind residue GLN279 in the beta chain in any structure?",
+         expect=dict(kind="respond", tools=["get_residue_contacts"],
+                     tool_arg=[["get_residue_contacts", "chemical_id"]],
+                     cites=[["get_residue_contacts", "entries_in_contact"]],
+                     answer_lacks=["shell", "within 5"], table=True,
+                     cards_action=["open_catalogue"], query_has=["rcsb_ids"]),
+         soft=dict(tool_arg=[["get_residue_contacts", "residue_name"]],
+                   cites=[["get_residue_contacts", "entries_with_compound"]])),
+
+    # The number is an entry's own (1JFF calls master 274 "THR 276"): the lookup
+    # works that out and the answer has to say which position it counted.
+    dict(id="residue_taxol_thr276_numbering", page="landing",
+         query="Is Thr276 of beta-tubulin in contact with paclitaxel?",
+         expect=dict(kind="respond", tools=["get_residue_contacts"],
+                     tool_arg=[["get_residue_contacts", "residue_name"]],
+                     cites=[["get_residue_contacts", "entries_in_contact"]],
+                     answer_lacks=["shell", "within 5"]),
+         soft=dict(answer_has=["274"])),
+
+    dict(id="residue_taxol_hbond_entries", page="catalogue",
+         query="Which structures have taxol hydrogen-bonded to residue 279 of beta-tubulin?",
+         expect=dict(kind="respond", tools=["get_residue_contacts"],
+                     tool_arg=[["get_residue_contacts", "kinds"]],
+                     cards_action=["open_catalogue"], query_has=["rcsb_ids"]),
+         soft=dict(cites=[["get_residue_contacts", "entries_in_contact"]], table=True)),
+
+    dict(id="residue_what_binds", page="landing",
+         query="Which ligands contact residue 279 of beta-tubulin?",
+         expect=dict(kind="respond", tools=["get_residue_contacts"], number=True, table=True,
+                     answer_lacks=["shell", "within 5"]),
+         soft=dict()),
+
+    # A residue taxol never touches: the answer is a counted "no".
+    dict(id="residue_taxol_not_bound", page="structure",
+         query="Does taxol bind Asn100 of beta-tubulin?",
+         expect=dict(kind="respond", tools=["get_residue_contacts"],
+                     cites=[["get_residue_contacts", "entries_with_compound"]],
+                     answer_lacks=["shell", "within 5"]),
+         soft=dict()),
+
+    dict(id="site_taxol_counts", page="landing",
+         query="Which residues does taxol bind on beta-tubulin?",
+         expect=dict(kind="respond", tools=["get_binding_site"], number=True, table=True,
+                     cites=[["get_binding_site", "entries"]],
+                     answer_lacks=["shell", "within 5"]),
          soft=dict()),
 
     dict(id="style_color_by_count", page="structure", view_mode="structure",
@@ -580,6 +634,19 @@ def evaluate(result, expect: Dict[str, Any]) -> List[str]:
     for needle in expect.get("answer_has", []):
         if needle.lower() not in (result.answer_markdown or "").lower():
             fails.append(f"answer_has: {needle!r} is not in the answer")
+
+    for needle in expect.get("answer_lacks", []):
+        if needle.lower() in (result.answer_markdown or "").lower():
+            fails.append(f"answer_lacks: {needle!r} is in the answer")
+
+    for tool, field in expect.get("cites", []):
+        call = next((t for t in result.trace if t.tool == tool and t.ok), None)
+        if call is None:
+            fails.append(f"cites: no {tool} call to take {field!r} from")
+            continue
+        value = R.run_retrieval_tool(tool, call.args).get(field)
+        if value is None or not re.search(rf"(?<!\d){value}(?!\d)", result.answer_markdown or ""):
+            fails.append(f"cites: the answer does not carry {tool}.{field} = {value}")
 
     if expect.get("number") and not re.search(r"\d", _result_text(result)):
         fails.append("number: expected a digit in the answer/data")

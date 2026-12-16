@@ -94,6 +94,22 @@ if errors:
     exit 1
 }
 
+# Step 1.7: Edges written by an image older than the contact_count property get it
+# now, from their own stored residues. Every "is this ligand bound to this chain"
+# query filters on it, so until this has run the catalogue shows no bound ligands.
+# Seconds on a full database; a no-op afterwards. Not fatal.
+echo "Setting contact counts on binding edges that lack them..."
+python cli.py backfill-contact-counts || echo "WARNING: backfill-contact-counts exited with an error; continuing."
+
+# Step 1.8: Chain limit. Entries with MAX_CHAINS (lib/etl/constants.py) polymer
+# chains or more are no longer collected; this removes the ones an earlier version
+# ingested, from Neo4j and from the data directory (their whole folder, mmCIF
+# included). A no-op once they are gone. Not fatal: without network the list
+# cannot be fetched and the next start tries again.
+echo "Removing entries at or above the chain limit..."
+write_status "pruning" "Removing entries above the chain limit..." 0 0 0 0 false
+python cli.py prune-over-limit --yes || echo "WARNING: prune-over-limit exited with an error; continuing."
+
 # Step 2: Collect every structure that lacks a COMPLETE local profile.
 # Idempotent and resumable:
 #   - structures with a complete <id>.json are skipped fast (generate_profile
@@ -104,7 +120,7 @@ if errors:
 # orphaned partially-collected structures when a previous run was interrupted
 # (e.g. by `docker compose down` during a redeploy).
 echo "Collecting structures missing a complete local profile..."
-write_status "collecting" "Collecting structures from PDB..." 0 0 809 0 false
+write_status "collecting" "Collecting structures from PDB..." 0 0 814 0 false
 # HANDOFF NOTE (for the session integrating this into the image/scripts):
 # Incremental upload -- collect a structure, then immediately ingest it into
 # Neo4j, in one sequential pass -- is the intended DEFAULT ingestion method.
@@ -133,7 +149,7 @@ python cli.py collect-missing --upload 2>&1 | while IFS= read -r line; do
         *"Failed to collect "*) FAILED=$((FAILED + 1)) ;;
     esac
     COUNT=$(find /mnt/tubetl_data -mindepth 1 -maxdepth 1 -type d 2>/dev/null | wc -l)
-    write_status "collecting" "Collecting structures and filling the catalogue..." "$COUNT" "$UPLOADED" 809 "$FAILED" false
+    write_status "collecting" "Collecting structures and filling the catalogue..." "$COUNT" "$UPLOADED" 814 "$FAILED" false
 done
 
 # Step 3: Catch any profiles that are on disk but still missing from Neo4j --

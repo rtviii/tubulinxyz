@@ -11,6 +11,13 @@ from neo4j import ManagedTransaction, Transaction
 from lib.types import LigandBindingSite, BindingSiteResidue
 
 
+def contact_count(residues: List[BindingSiteResidue]) -> int:
+    """Residues on an edge that make at least one typed contact. The edge is created
+    for everything within 5 A; a ligand (or partner) BINDS the chain only when this
+    is above zero, and every reader filters on it."""
+    return sum(1 for r in residues if r.interactions)
+
+
 def create_binding_site_relationships(
     tx: Transaction | ManagedTransaction,
     binding_site: LigandBindingSite,
@@ -41,7 +48,8 @@ def create_binding_site_relationships(
 
             MERGE (li)-[r:NEAR_POLYMER]->(pi)
             SET r.residues_json = $residues_json,
-                r.residue_count = $residue_count
+                r.residue_count = $residue_count,
+                r.contact_count = $contact_count
         """, {
             "rcsb_id": parent_rcsb_id,
             "lig_auth_id": binding_site.ligand_auth_asym_id,
@@ -50,6 +58,7 @@ def create_binding_site_relationships(
             "poly_auth_id": chain_id,
             "residues_json": residues_json,
             "residue_count": len(residues),
+            "contact_count": contact_count(residues),
         })
         count += 1
     return count

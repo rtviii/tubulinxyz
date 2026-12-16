@@ -14,12 +14,13 @@ internally from the flat args before delegating to the existing query layer.
 """
 from __future__ import annotations
 
+import json
 from collections import Counter
-from typing import Any, Callable, Dict, List, Literal, Optional, Tuple, Type
+from typing import Any, Callable, Dict, List, Optional, Tuple, Type
 
 from pydantic import BaseModel, Field
 
-from neo4j_tubxz.db_lib_reader import db_reader
+from neo4j_tubxz.db_lib_reader import db_reader, RARE_CONTACT_FLOOR
 from neo4j_tubxz.models import LigandFilters, StructureFilters
 
 from api.nl_translator.facets_loader import load_facet_context
@@ -73,22 +74,41 @@ class ResolveStructureArgs(BaseModel):
     ligand: Optional[str] = Field(None, description="Optional chem comp id that must bind, e.g. 'GTP'")
 
 
+_KINDS_DESC = (
+    "Count only these kinds of contact (default: any). Any of: hydrogen_bond, weak_hydrogen_bond, "
+    "ionic, cation_pi, pi_stacking, halogen_bond, hydrophobic, metal_coordination, water_bridge, covalent. "
+    "Set it only when the user names a kind (\"hydrogen-bonded to\", \"salt bridge\")."
+)
+
+
 class GetBindingSiteArgs(BaseModel):
-    """Canonical (cross-structure) binding-site residues for a ligand on a
-    family, as master-alignment positions with frequency. This is the GROUNDED
-    source of binding residues — never recall them from memory."""
+    """Consensus binding site of a ligand on a family: the master-alignment
+    positions it makes a typed contact with, each with the number of entries. This
+    is the GROUNDED source of binding residues — never recall them from memory."""
     chemical_id: str = Field(..., description="PDB chem comp id, e.g. 'TA1', 'GTP', 'LOC'")
     family: str = Field(..., description="e.g. 'tubulin_beta'")
-    contact: Literal["shell", "interacting"] = Field("shell", description='"shell" (default) = every residue within 5 A. "interacting" = only residues that make a typed contact (hydrogen bond, hydrophobic, ionic, pi, halogen, metal, water bridge, covalent); use it when the user says bonded / interacting / in contact / makes contacts rather than near or around.')
+    kinds: Optional[List[str]] = Field(None, description=_KINDS_DESC)
 
 
 class GetPartnerBindingSiteArgs(BaseModel):
-    """Canonical (cross-structure) TUBULIN interface residues that a MAP family
-    contacts, as master-alignment positions with frequency. This is the GROUNDED
-    source of MAP-on-tubulin interface residues — never recall them from memory."""
+    """Consensus footprint of a MAP family on a tubulin family: the master-alignment
+    positions of the tubulin it makes a typed contact with, each with the number of
+    entries. The GROUNDED source of MAP-on-tubulin interface residues — never
+    recall them from memory."""
     map_family: str = Field(..., description="MAP family enum, e.g. 'map_eb_family', 'map_stathmin', 'map_kinesin13'")
     tubulin_family: str = Field(..., description="Tubulin family the interface is reported ON, e.g. 'tubulin_beta', 'tubulin_alpha'")
-    contact: Literal["shell", "interacting"] = Field("shell", description='"shell" (default) = every residue within 5 A. "interacting" = only residues that make a typed contact (hydrogen bond, hydrophobic, ionic, pi, halogen, metal, water bridge, covalent); use it when the user says bonded / interacting / in contact / makes contacts rather than near or around.')
+    kinds: Optional[List[str]] = Field(None, description=_KINDS_DESC)
+
+
+class GetResidueContactsArgs(BaseModel):
+    """Contacts at ONE residue position of a family. With chemical_id: does that
+    compound contact the residue, in how many entries, by which kinds of contact,
+    and in which entries. Without chemical_id: which compounds contact it."""
+    family: str = Field(..., description="e.g. 'tubulin_beta'")
+    position: int = Field(..., description="The residue NUMBER exactly as the user wrote it (279 for 'GLN279' / 'Q279' / 'residue 279').")
+    residue_name: Optional[str] = Field(None, description="The residue TYPE the user wrote, if any ('GLN', 'Q', 'glutamine'). Pass it whenever they named one: it settles which numbering they meant.")
+    chemical_id: Optional[str] = Field(None, description="PDB chem comp id, e.g. 'TA1'. Omit to list every compound that contacts the position.")
+    kinds: Optional[List[str]] = Field(None, description=_KINDS_DESC)
 
 
 class CountModificationsArgs(BaseModel):
@@ -118,13 +138,12 @@ class CountVariantsArgs(BaseModel):
 
 
 class GetBindingContactsArgs(BaseModel):
-    """Resolve ligand-contact master positions across a family (DB-wide), for a
-    set of chemical ids. Use for "where does X bind on <family>" when no single
-    loaded structure is in view."""
+    """Master positions a set of compounds makes a typed contact with on a family,
+    optionally within specific structures. Use for ONE structure's own pocket
+    (pass structure_ids) or for several compounds at once."""
     family: str
     chemical_ids: List[str] = Field(..., description="e.g. ['TA1','GTP']")
     structure_ids: Optional[List[str]] = Field(None, description="Restrict to specific PDB ids")
-    contact: Literal["shell", "interacting"] = Field("shell", description='"shell" (default) = every residue within 5 A. "interacting" = only residues that make a typed contact (hydrogen bond, hydrophobic, ionic, pi, halogen, metal, water bridge, covalent); use it when the user says bonded / interacting / in contact / makes contacts rather than near or around.')
 
 
 class GetFacetsArgs(BaseModel):
@@ -273,7 +292,8 @@ def get_structure_chains(a: GetStructureChainsArgs) -> Dict[str, Any]:
     query = """
     MATCH (s:Structure {rcsb_id: $rcsb})-[:HAS_INSTANCE]->(pi:PolypeptideInstance)
           -[:INSTANCE_OF]->(pe:PolypeptideEntity)
-    OPTIONAL MATCH (ni:NonpolymerInstance)-[:NEAR_POLYMER]->(pi)
+    OPTIONAL MATCH (ni:NonpolymerInstance)-[r:NEAR_POLYMER]->(pi)
+    WHERE r.contact_count > 0
     OPTIONAL MATCH (ni)-[:INSTANCE_OF]->(:NonpolymerEntity)-[:DEFINED_BY_CHEMICAL]->(c:Chemical)
     WITH pi.auth_asym_id AS chain,
          pe.family AS family,
@@ -309,51 +329,195 @@ def resolve_structure(a: ResolveStructureArgs) -> Dict[str, Any]:
 
 
 def _top_position(r: Any) -> Dict[str, Any]:
-    """One consensus position for the model: frequency, and the kinds of contact it
-    makes (most common first) when the entries carry typed contacts."""
-    out: Dict[str, Any] = {"master_index": r.master_index, "frequency": round(r.frequency, 3)}
-    if r.interactions:
-        out["contacts"] = [k for k, _ in sorted(r.interactions.items(), key=lambda kv: -kv[1])]
-    return out
+    """One consensus position for the model: the entries it is in contact in, and
+    the kinds of contact with their entry counts, most common first."""
+    return {
+        "master_index": r.master_index,
+        "entries": r.count,
+        "contacts": dict(sorted(r.interactions.items(), key=lambda kv: -kv[1])),
+    }
+
+
+def _site_result(site: Any) -> Dict[str, Any]:
+    """The part of a consensus-site result that ligand and partner sites share.
+    `positions` holds the positions at or above the rare floor; the rest are only
+    counted (`rare_positions`), so they are neither listed nor drawn by default."""
+    common = [r for r in site.residues if r.frequency >= RARE_CONTACT_FLOOR]
+    ranked = sorted(common, key=lambda r: (-r.count, r.master_index))
+    return {
+        "entries": site.structure_count,
+        **_capped_positions([r.master_index for r in common]),
+        "rare_positions": len(site.residues) - len(common),
+        "top_positions": [_top_position(r) for r in ranked[:_SAMPLE]],
+        # entries per position, for the table (private: never reaches the model)
+        "_position_entries": {r.master_index: r.count for r in common},
+        "_position_kinds": {r.master_index: dict(r.interactions) for r in common},
+    }
 
 
 def get_binding_site(a: GetBindingSiteArgs) -> Dict[str, Any]:
-    site = db_reader.get_canonical_binding_site(a.chemical_id, a.family, contact=a.contact)
-    if site is None:
-        return {"found": False, "chemical_id": a.chemical_id.upper(), "family": a.family, "contact": a.contact}
-    residues = sorted(site.residues, key=lambda r: r.frequency, reverse=True)
+    site = db_reader.get_canonical_binding_site(a.chemical_id, a.family, kinds=a.kinds)
+    if site is None or not site.residues:
+        return {"found": False, "chemical_id": a.chemical_id.upper(), "family": a.family}
     return {
         "found": True,
         "chemical_id": site.chemical_id,
         "chemical_name": site.chemical_name,
         "family": site.family,
-        "contact": site.contact,
-        "structure_count": site.structure_count,
-        **_capped_positions([r.master_index for r in site.residues]),
-        "top_positions": [_top_position(r) for r in residues[:_SAMPLE]],
+        **_site_result(site),
     }
 
 
 def get_partner_binding_site(a: GetPartnerBindingSiteArgs) -> Dict[str, Any]:
-    site = db_reader.get_canonical_partner_site(a.map_family, a.tubulin_family, contact=a.contact)
-    if site is None:
+    site = db_reader.get_canonical_partner_site(a.map_family, a.tubulin_family, kinds=a.kinds)
+    if site is None or not site.residues:
         return {
             "found": False,
             "map_family": a.map_family,
             "tubulin_family": a.tubulin_family,
             "family": a.tubulin_family,  # harvest join key -- MUST be the tubulin family
         }
-    residues = sorted(site.residues, key=lambda r: r.frequency, reverse=True)
     return {
         "found": True,
         "map_family": site.map_family,
         "tubulin_family": site.tubulin_family,
         "family": site.tubulin_family,  # harvest join key -- MUST be the tubulin family
-        "contact": site.contact,
-        "structure_count": site.structure_count,
-        **_capped_positions([r.master_index for r in site.residues]),
-        "top_positions": [_top_position(r) for r in residues[:_SAMPLE]],
+        **_site_result(site),
     }
+
+
+_AA3_BY_LETTER = {
+    "A": "ALA", "R": "ARG", "N": "ASN", "D": "ASP", "C": "CYS", "Q": "GLN", "E": "GLU",
+    "G": "GLY", "H": "HIS", "I": "ILE", "L": "LEU", "K": "LYS", "M": "MET", "F": "PHE",
+    "P": "PRO", "S": "SER", "T": "THR", "W": "TRP", "Y": "TYR", "V": "VAL",
+}
+_AA3_BY_NAME = {
+    "alanine": "ALA", "arginine": "ARG", "asparagine": "ASN", "aspartate": "ASP", "aspartic acid": "ASP",
+    "cysteine": "CYS", "glutamine": "GLN", "glutamate": "GLU", "glutamic acid": "GLU", "glycine": "GLY",
+    "histidine": "HIS", "isoleucine": "ILE", "leucine": "LEU", "lysine": "LYS", "methionine": "MET",
+    "phenylalanine": "PHE", "proline": "PRO", "serine": "SER", "threonine": "THR", "tryptophan": "TRP",
+    "tyrosine": "TYR", "valine": "VAL",
+}
+# How many entry ids the model sees; the card carries them all.
+_MAX_ENTRY_IDS = 12
+
+
+def _aa3(name: Optional[str]) -> Optional[str]:
+    """Three-letter code for a residue type written as 'GLN', 'Q' or 'glutamine'."""
+    t = (name or "").strip()
+    if not t:
+        return None
+    if len(t) == 1:
+        return _AA3_BY_LETTER.get(t.upper())
+    return t.upper() if t.upper() in _AA3_BY_LETTER.values() else _AA3_BY_NAME.get(t.lower())
+
+
+def _reference_residue(family: str, master_index: int) -> Optional[str]:
+    """Three-letter code of the family reference (the consensus of the master
+    alignment) at a master position; None when the family has no alignment."""
+    try:
+        from lib.types import TubulinFamily
+        from api.routers.router_msa import get_cached_aligner
+        letter = get_cached_aligner(TubulinFamily(family)).consensus.get_residue(master_index - 1)
+    except Exception:
+        return None
+    return _AA3_BY_LETTER.get(str(letter).upper())
+
+
+def _author_reading(family: str, number: int, residue: str, chemical_id: Optional[str]) -> Optional[int]:
+    """The master position that entries call `residue` `number` in their OWN
+    numbering, if any do: read off the residues ligands contact in this family
+    (the given compound first, any compound otherwise). The commonest wins."""
+    query = """
+    MATCH (li:NonpolymerInstance)-[:INSTANCE_OF]->(:NonpolymerEntity)-[:DEFINED_BY_CHEMICAL]->(c:Chemical)
+    WHERE $chem IS NULL OR c.chemical_id = $chem
+    MATCH (li)-[r:NEAR_POLYMER]->(:PolypeptideInstance)-[:INSTANCE_OF]->(:PolypeptideEntity {family: $family})
+    WHERE r.contact_count > 0 AND r.residues_json CONTAINS $needle
+    RETURN r.residues_json AS j
+    """
+    needle = f'"auth_seq_id": {number},'
+    for chem in ([chemical_id.upper(), None] if chemical_id else [None]):
+        counter: Counter = Counter()
+        with db_reader.adapter.driver.session() as session:
+            for row in session.run(query, chem=chem, family=family, needle=needle):
+                for res in json.loads(row["j"]):
+                    if (res.get("auth_seq_id") == number and res.get("comp_id") == residue
+                            and res.get("master_index") is not None):
+                        counter[res["master_index"]] += 1
+        if counter:
+            return counter.most_common(1)[0][0]
+    return None
+
+
+def get_residue_contacts(a: GetResidueContactsArgs) -> Dict[str, Any]:
+    """Which numbering the user meant is settled here, not by the model: the
+    number is read as a master-alignment position when the residue type agrees
+    with the family reference there (or none was given); otherwise as an entry's
+    own numbering when entries carry that residue under that number; otherwise it
+    stays a master position and the result says the name and number disagree."""
+    asked = _aa3(a.residue_name)
+    master = a.position
+    reference = _reference_residue(a.family, master)
+    if asked and reference and asked != reference:
+        alt = _author_reading(a.family, a.position, asked, a.chemical_id)
+        if alt is not None and alt != master:
+            numbering = (f"{asked} {a.position} is the numbering of individual entries; it is master-alignment "
+                         f"position {alt} (reference residue {_reference_residue(a.family, alt) or '?'}), "
+                         f"and the counts are for that position")
+            master, reference = alt, _reference_residue(a.family, alt)
+        else:
+            numbering = (f"read as master-alignment position {master}, where the family reference has "
+                         f"{reference}, not {asked}: the residue name and the number do not agree, and no "
+                         f"entry in contact carries {asked} {a.position} in its own numbering either")
+    else:
+        numbering = f"read as master-alignment position {master}" + (
+            f", where the family reference has {reference}" if reference else "")
+
+    pc = db_reader.get_position_contacts(a.family, master, chemical_id=a.chemical_id, kinds=a.kinds)
+    out: Dict[str, Any] = {
+        "family": a.family,
+        "master_index": master,
+        "reference_residue": reference,
+        "numbering": numbering,
+        "positions": [master],
+    }
+    if a.kinds:
+        out["kinds"] = a.kinds
+
+    if a.chemical_id:
+        chem = a.chemical_id.upper()
+        out["chemical_id"] = chem
+        c = next((x for x in pc.compounds if x.chemical_id == chem), None)
+        if c is None:
+            out["found"] = False
+            out["note"] = f"{chem} makes no typed contact with any {a.family} chain in the database"
+            return out
+        ids = [e.rcsb_id for e in c.entries]
+        own = Counter(f"{e.comp_id} {e.auth_seq_id}" for e in c.entries)
+        out.update({
+            "found": True,
+            "chemical_name": c.chemical_name,
+            "entries_in_contact": c.contact_count,
+            "entries_with_compound": c.structure_count,
+            "contacts": c.interactions,
+            "entry_ids": ids[:_MAX_ENTRY_IDS],
+            "entry_ids_truncated": len(ids) > _MAX_ENTRY_IDS,
+            "named_in_entries": dict(own.most_common(3)),
+            "_entry_ids": ids,
+            "_entries": [e.model_dump() for e in c.entries],
+        })
+        return out
+
+    out["found"] = bool(pc.compounds)
+    out["compounds"] = [
+        {"chemical_id": c.chemical_id, "chemical_name": (c.chemical_name or "")[:60] or None,
+         "entries_in_contact": c.contact_count, "entries_with_compound": c.structure_count,
+         "contacts": c.interactions}
+        for c in pc.compounds[:_SAMPLE]
+    ]
+    out["compounds_total"] = len(pc.compounds)
+    out["_entry_ids"] = sorted({e.rcsb_id for c in pc.compounds for e in c.entries})
+    return out
 
 
 def count_modifications(a: CountModificationsArgs) -> Dict[str, Any]:
@@ -396,7 +560,6 @@ def get_binding_contacts(a: GetBindingContactsArgs) -> Dict[str, Any]:
         family=a.family,
         chemical_ids=a.chemical_ids,
         structure_ids=a.structure_ids,
-        contact=a.contact,
     )
     recs = resolve_binding_contact_track(spec)
     out = _summarize_positions(recs, type_key="chemical_id")
@@ -449,13 +612,18 @@ RETRIEVAL_TOOLS: List[RetrievalTool] = [
     ),
     RetrievalTool(
         name="get_binding_site",
-        description="Canonical cross-structure binding residues (master positions + frequency) for a ligand on a family. The grounded source of binding residues.",
+        description="Consensus binding site of a ligand on a family: the master positions it makes a typed contact with, with entry counts and kinds of contact. The grounded source of binding residues.",
         args_model=GetBindingSiteArgs, fn=lambda x: get_binding_site(x),
     ),
     RetrievalTool(
         name="get_partner_binding_site",
-        description="Canonical cross-structure TUBULIN interface residues (master positions + frequency) that a MAP family contacts. The grounded source of MAP-on-tubulin interface residues; never recall them. Pass map_family (e.g. 'map_eb_family') and the tubulin_family the interface is reported ON (e.g. 'tubulin_beta').",
+        description="Consensus footprint of a MAP family on tubulin: the TUBULIN master positions it makes a typed contact with, with entry counts and kinds of contact. The grounded source of MAP-on-tubulin interface residues; never recall them. Pass map_family (e.g. 'map_eb_family') and the tubulin_family the interface is reported ON (e.g. 'tubulin_beta').",
         args_model=GetPartnerBindingSiteArgs, fn=lambda x: get_partner_binding_site(x),
+    ),
+    RetrievalTool(
+        name="get_residue_contacts",
+        description="Contacts at ONE residue of a family. With chemical_id: does that compound contact the residue, in how many entries, by which kinds of contact, in which entries ('does taxol bind GLN279 of beta-tubulin', 'which structures have taxol hydrogen-bonded to 279'). Without chemical_id: which compounds contact it ('what binds residue 279'). Works out which numbering the user meant.",
+        args_model=GetResidueContactsArgs, fn=lambda x: get_residue_contacts(x),
     ),
     RetrievalTool(
         name="count_modifications",
@@ -469,7 +637,7 @@ RETRIEVAL_TOOLS: List[RetrievalTool] = [
     ),
     RetrievalTool(
         name="get_binding_contacts",
-        description="DB-wide ligand-contact master positions for chemical ids on a family. Use for 'where does X bind on <family>' without a loaded structure.",
+        description="Master positions that the given compounds make a typed contact with on a family, optionally within specific structures (structure_ids) for ONE structure's own pocket.",
         args_model=GetBindingContactsArgs, fn=lambda x: get_binding_contacts(x),
     ),
     RetrievalTool(
