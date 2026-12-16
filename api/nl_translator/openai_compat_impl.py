@@ -31,6 +31,7 @@ from neo4j_tubxz.models import (
     PolypeptideEntityFilters,
     LigandFilters,
 )
+from api.nl_translator.config import llm_extra_body
 from api.nl_translator.interface import (
     TranslationResult,
     Target,
@@ -198,6 +199,8 @@ class OpenAICompatNLTranslator:
         )
         self._model = resolved_model
         self._max_tokens = max_tokens
+        # Provider-specific request fields (e.g. reasoning off) — see config.llm_extra_body.
+        self._extra_body = llm_extra_body() or None
         self._tools = _build_tools()
         self._viewer_tools = _build_viewer_tools()
         self._viewer_models_by_name: Dict[str, Type[BaseModel]] = {
@@ -224,6 +227,7 @@ class OpenAICompatNLTranslator:
         response = self._client.chat.completions.create(
             model=self._model,
             max_tokens=self._max_tokens,
+            extra_body=self._extra_body,
             tools=self._tools,
             tool_choice="auto",
             messages=[
@@ -245,6 +249,7 @@ class OpenAICompatNLTranslator:
         response = self._client.chat.completions.create(
             model=self._model,
             max_tokens=self._max_tokens,
+            extra_body=self._extra_body,
             tools=self._global_tools,
             tool_choice="auto",
             messages=[
@@ -269,6 +274,7 @@ class OpenAICompatNLTranslator:
         response = self._client.chat.completions.create(
             model=self._model,
             max_tokens=self._max_tokens,
+            extra_body=self._extra_body,
             tools=self._viewer_tools,
             tool_choice="auto",
             messages=[
