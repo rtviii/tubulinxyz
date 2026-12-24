@@ -1,5 +1,6 @@
 import asyncio
 import os
+import random
 from pathlib import Path
 from typing import Optional
 import typer
@@ -241,64 +242,78 @@ def db_stats():
     """
     reader = Neo4jReader()
     try:
-        console.print("Fetching database statistics...", style="cyan")
-        
-        # Node Labels
-        labels = reader.node_types()
-        console.print(f"[bold]Node Labels:[/bold] {', '.join(labels)}")
-        
-        # ID Count
-        ids = reader.all_ids()
-        console.print(f"[bold]Total Structures:[/bold] {len(ids)}")
-        if ids:
-            console.print(f"[dim]Sample IDs: {', '.join(ids[:5])}...[/dim]")
-            
-        # Taxa Counts
-        src_taxa = reader.get_taxa("source")
-        host_taxa = reader.get_taxa("host")
-        console.print(f"[bold]Unique Source Taxa:[/bold] {len(src_taxa)}")
-        console.print(f"[bold]Unique Host Taxa:[/bold] {len(host_taxa)}")
-
+        ids = reader.all_structure_ids()
+        console.print(f"[bold]Structures:[/bold] {len(ids)}")
+        with reader.adapter.driver.session() as session:
+            for side in ("source", "host"):
+                n = session.run(
+                    f"MATCH (s:Structure) UNWIND s.{'src' if side == 'source' else 'host'}_organism_ids AS t "
+                    "RETURN count(DISTINCT t) AS n"
+                ).single()["n"]
+                console.print(f"[bold]{side.capitalize()} organisms:[/bold] {n}")
+            bound = session.run(
+                "MATCH ()-[r:NEAR_POLYMER]->() "
+                "RETURN count(r) AS edges, count(CASE WHEN r.contact_count > 0 THEN 1 END) AS bound"
+            ).single()
+            console.print(
+                f"[bold]Ligand-chain pairs in contact:[/bold] {bound['bound']} of {bound['edges']} within 5 A"
+            )
+            table = Table("Node label", "Count")
+            for r in session.run("MATCH (n) UNWIND labels(n) AS l RETURN l, count(*) AS n ORDER BY n DESC"):
+                table.add_row(r["l"], str(r["n"]))
+            console.print(table)
+        console.print("[bold]Tubulin and partner families (entities):[/bold]")
+        for f in reader.get_tubulin_families():
+            console.print(f"  {f['family']}: {f['count']}")
     except Exception as e:
         console.print(f"[bold red]Error fetching stats:[/bold red] {e}")
+        raise typer.Exit(code=1)
+    finally:
+        reader.adapter.close()
 
 @app.command(name="inspect-struct")
 def inspect_structure(
     rcsb_id: Annotated[Optional[str], typer.Argument(help="RCSB ID to inspect. If omitted, picks random.")] = None
 ):
     """
-    Fetch a structure (random or specific) and display its deep data (ligands, proteins).
+    Show one structure as the database holds it: its polypeptides and ligands.
     """
     reader = Neo4jReader()
     try:
-        if rcsb_id:
-            console.print(f"Fetching [magenta]{rcsb_id}[/magenta]...", style="cyan")
-            data = reader.get_structure_by_id(rcsb_id)
-            if not data:
-                console.print(f"[red]Structure {rcsb_id} not found in DB.[/red]")
-                return
-        else:
-            console.print("Fetching [magenta]random structure[/magenta]...", style="cyan")
-            data = reader.random_structure()
-        
-        # Display
-        console.print(f"\n[bold underline]Structure: {data['rcsb_id']}[/bold underline]")
-        console.print(f"Title: {data.get('citation_title', 'N/A')}")
-        console.print(f"Method: {data.get('expMethod', 'N/A')} | Res: {data.get('resolution', 'N/A')}A")
-        
-        proteins = data.get('proteins', [])
-        console.print(f"\n[bold]Proteins ({len(proteins)}):[/bold]")
-        for p in proteins:
-            fam = p.get('family', 'Unknown')
-            console.print(f" - Chain [yellow]{p['auth_asym_id']}[/yellow]: {p.get('rcsb_pdbx_description', 'N/A')} (Family: {fam})")
+        if not rcsb_id:
+            ids = reader.all_structure_ids()
+            if not ids:
+                console.print("[red]The database holds no structures.[/red]")
+                raise typer.Exit(code=1)
+            rcsb_id = random.choice(ids)
+        data = reader.get_structure(rcsb_id)
+        if not data:
+            console.print(f"[red]Structure {rcsb_id} not found in DB.[/red]")
+            raise typer.Exit(code=1)
 
-        ligands = data.get('ligands', [])
+        s = data["structure"]
+        console.print(f"[bold underline]{s['rcsb_id']}[/bold underline]  {s.get('citation_title') or 'no title'}")
+        console.print(f"{s.get('expMethod') or 'method unknown'}, {s.get('resolution') or '?'} A, {s.get('citation_year') or 'no year'}")
+
+        polypeptides = data["polypeptide_entities"]
+        console.print(f"\n[bold]Polypeptides ({len(polypeptides)}):[/bold]")
+        for e in polypeptides:
+            chains = ", ".join(e.get("pdbx_strand_ids") or [])
+            family = e.get("family") or "no family"
+            console.print(f"  chains [yellow]{chains}[/yellow]: {e.get('pdbx_description') or 'N/A'} ({family})")
+
+        ligands = data["ligand_entities"]
         console.print(f"\n[bold]Ligands ({len(ligands)}):[/bold]")
         for l in ligands:
-            console.print(f" - [green]{l['chemicalId']}[/green]: {l.get('chemicalName', 'N/A')}")
-
+            chem = l.get("chemical") or {}
+            console.print(f"  [green]{chem.get('chemical_id') or l['entity'].get('chemical_id')}[/green]: {chem.get('chemical_name') or 'N/A'}")
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[bold red]Error:[/bold red] {e}")
+        raise typer.Exit(code=1)
+    finally:
+        reader.adapter.close()
 
 @app.command(name="list-structs")
 def list_structures(
@@ -311,36 +326,26 @@ def list_structures(
     Search structures with filters.
     """
     reader = Neo4jReader()
-    
-    # Build params
     filters = StructureFilters(
         limit=limit,
         search=search,
-        year_min=min_year if min_year else None,
+        year_min=min_year,
         sourceTaxa=[source_taxid] if source_taxid else None
     )
-    
     try:
-        structs, total, next_cursor = reader.list_structs_filtered(filters)
-        console.print(f"Found [bold]{total}[/bold] structures matching criteria.")
-        
-        # --- FIX IS HERE: Use Table directly ---
+        found = reader.list_structures(filters)
+        console.print(f"[bold]{found.total_count}[/bold] structures match.")
         table = Table("ID", "Year", "Resolution", "Title")
-        
-        for s in structs:
-            table.add_row(
-                s['rcsb_id'], 
-                str(s.get('citation_year', '')), 
-                str(s.get('resolution', '')), 
-                (s.get('citation_title', 'N/A') or "N/A")[:50]+"..."
-            )
+        for s in found.data:
+            table.add_row(s.rcsb_id, str(s.citation_year or ""), str(s.resolution or ""), (s.citation_title or "N/A")[:60])
         console.print(table)
-        
-        if next_cursor:
-            console.print(f"[dim]Next cursor: {next_cursor}[/dim]")
-            
+        if found.has_more:
+            console.print(f"[dim]Showing the first {len(found.data)}; use --limit for more (up to 500).[/dim]")
     except Exception as e:
         console.print(f"[bold red]Error:[/bold red] {e}")
+        raise typer.Exit(code=1)
+    finally:
+        reader.adapter.close()
 
 @app.command(name="collect-all")
 def collect_all(
